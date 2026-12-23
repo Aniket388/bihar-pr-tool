@@ -15,7 +15,7 @@ from youtube_transcript_api import YouTubeTranscriptApi
 st.set_page_config(page_title="Video Context & Wikipedia Media Extractor", layout="wide")
 
 WIKI_HEADERS = {
-    "User-Agent": "BiharPRWikiExtractor/3.2 (https://streamlit.app; contact@biharpr.local)"
+    "User-Agent": "BiharPRWikiExtractor/3.3 (https://streamlit.app; contact@biharpr.local)"
 }
 
 FALLBACK_MODELS = [
@@ -143,7 +143,7 @@ def upload_media_bytes_to_gemini(client: genai.Client, data: bytes, mime_type: s
             os.remove(tmp_path)
 
 
-# ---------- 2. STAGE 1: TRANSCRIBE VIDEO & UNDERSTAND CONTEXT ----------
+# ---------- 2. STAGE 1: FAST CONTEXT ANALYSIS (NO REDUNDANT SCRIPT ECHO) ----------
 
 def transcribe_and_analyze_context(
     api_key: str,
@@ -157,37 +157,68 @@ def transcribe_and_analyze_context(
     client = genai.Client(api_key=api_key)
     remote_file_name = None
 
-    system_prompt = f"""
+    is_script = input_mode == "Paste Script"
+
+    if is_script:
+        # Fast schema: do NOT ask Gemini to rewrite/echo the user's script
+        system_prompt = f"""
 You are a Senior Video Researcher & Bihar Political/Governance PR Analyst.
+Read the provided script, understand its complete context quickly and concisely, and choose 5 to 6 REAL, specific Wikipedia articles that directly match the exact people, places, institutions, schemes, or events in the script.
+- Prefer specific articles (e.g., "Samrat Choudhary", "Bapu Sabhagar", "Patna Metro") over overly broad country/continent pages unless central to the script.
+- Include up to 2 Hindi Wikipedia titles only when relevant for local Bihar figures/places.
+- Keep bullet points crisp and high-signal.
 
-YOUR JOB (STRICT ORDER):
-1. TRANSCRIBE FIRST: If a video or audio input is provided, produce an accurate, clean verbatim transcript of everything spoken (in the original spoken Hindi/Hinglish/English) plus note any key on-screen text/names/banners shown in the video.
-2. UNDERSTAND CONTEXT: Deeply understand what happened, why it happened, the need, key people, exact Bihar/Indian locations, government departments, schemes, historical background, and how it impacts the Bihar Government (including CM Samrat Choudhary if relevant) and the people of Bihar.
-3. CHOOSE EXACT WIKIPEDIA ARTICLES: Based strictly on the understood context, select 6 to 8 REAL Wikipedia article titles that directly cover the exact people, places, institutions, culture, schemes, or events from this video/script.
-   - Give exact English Wikipedia titles (e.g., "Samrat Choudhary", "Patna", "Bapu Sabhagar", "Music of Bihar", "Folk music of India").
-   - Also include up to 3 Hindi Wikipedia titles if relevant for local Bihar leaders/places.
-   - Never guess generic or unrelated topics. Every chosen Wikipedia article must directly match the context of the video/script.
-
-Output language for analysis fields: {output_lang} (keep `transcript` in the video's original spoken language and `english_wikipedia_articles` in English).
+Output language for analysis fields: {output_lang} (keep `english_wikipedia_articles` in English).
 
 Return ONLY valid JSON with this exact schema:
 {{
-  "headline": "Clear 1-line title describing the video/script",
-  "transcript": "Full verbatim spoken transcript with rough timestamps like [00:00] if video/audio was provided, or the cleaned input script",
-  "on_screen_text_and_visuals": ["Key names, numbers, banners, or locations seen in the video/images"],
+  "headline": "Clear 1-line title describing the script",
+  "on_screen_text_and_visuals": ["Key people, places, numbers, or scenes mentioned in the script"],
   "context_understanding": {{
-    "what_happened": "Detailed factual breakdown of what happened",
-    "why_it_happened": "Underlying trigger, political/policy reason, or background",
-    "the_need": "What specific problem or gap this addresses",
-    "benefits_bihar_govt": ["Concrete benefits/implications for the Bihar Government"],
-    "benefits_people_of_bihar": ["Concrete benefits/implications for the people of Bihar"],
-    "pr_takeaways": ["Key PR narrative angles and facts the team needs"]
+    "what_happened": "Concise factual breakdown",
+    "why_it_happened": "Underlying trigger or background",
+    "the_need": "Specific problem or gap addressed",
+    "benefits_bihar_govt": ["Concrete implications/benefits for the Bihar Government"],
+    "benefits_people_of_bihar": ["Concrete implications/benefits for the people of Bihar"],
+    "pr_takeaways": ["Key PR angles"]
   }},
   "english_wikipedia_articles": [
-    {{"title": "Exact English Wikipedia Article Title", "why_relevant": "1-line reason this page matches the video context"}}
+    {{"title": "Exact English Wikipedia Article Title", "why_relevant": "Short 1-line reason"}}
   ],
   "hindi_wikipedia_articles": [
-    {{"title": "Exact Hindi Wikipedia Article Title in Devanagari", "why_relevant": "1-line reason"}}
+    {{"title": "Exact Hindi Wikipedia Article Title in Devanagari", "why_relevant": "Short 1-line reason"}}
+  ]
+}}
+"""
+    else:
+        system_prompt = f"""
+You are a Senior Video Researcher & Bihar Political/Governance PR Analyst.
+
+YOUR JOB (STRICT ORDER):
+1. TRANSCRIBE FIRST: Produce a clean verbatim transcript of everything spoken in the video/audio (original Hindi/Hinglish/English) plus note key on-screen text/banners.
+2. UNDERSTAND CONTEXT: Break down what happened, why it happened, the need, and impacts on the Bihar Government (including CM Samrat Choudhary if relevant) and the people of Bihar.
+3. CHOOSE EXACT WIKIPEDIA ARTICLES: Select 5 to 6 REAL, specific English Wikipedia article titles (plus up to 2 Hindi Wikipedia titles if relevant) matching the exact people, places, institutions, schemes, or events.
+
+Output language for analysis fields: {output_lang} (keep `transcript` in original spoken language and `english_wikipedia_articles` in English).
+
+Return ONLY valid JSON with this exact schema:
+{{
+  "headline": "Clear 1-line title describing the video/post",
+  "transcript": "Full verbatim spoken transcript with rough timestamps like [00:00]",
+  "on_screen_text_and_visuals": ["Key names, numbers, banners, or locations seen"],
+  "context_understanding": {{
+    "what_happened": "Detailed factual breakdown",
+    "why_it_happened": "Underlying trigger or background",
+    "the_need": "Specific problem or gap addressed",
+    "benefits_bihar_govt": ["Concrete benefits/implications for the Bihar Government"],
+    "benefits_people_of_bihar": ["Concrete benefits/implications for the people of Bihar"],
+    "pr_takeaways": ["Key PR narrative angles"]
+  }},
+  "english_wikipedia_articles": [
+    {{"title": "Exact English Wikipedia Article Title", "why_relevant": "Short 1-line reason"}}
+  ],
+  "hindi_wikipedia_articles": [
+    {{"title": "Exact Hindi Wikipedia Article Title in Devanagari", "why_relevant": "Short 1-line reason"}}
   ]
 }}
 """
@@ -199,8 +230,7 @@ Return ONLY valid JSON with this exact schema:
             contents.append(types.Part.from_uri(file_uri=canonical_yt, mime_type="video/mp4"))
             contents.append(
                 f"Watch and listen to this full YouTube video ({canonical_yt}). "
-                "First transcribe all spoken words accurately, read any on-screen text, understand the full context, "
-                "and then pick the exact Wikipedia articles on the same topic."
+                "Transcribe all spoken words accurately, understand the full context, and pick the exact Wikipedia articles on the same topic."
             )
             try:
                 resp, used_model = generate_with_fallback(
@@ -241,13 +271,16 @@ Return ONLY valid JSON with this exact schema:
             contents.append("Transcribe this entire video/audio file accurately first, understand its full context, and select exact Wikipedia articles matching the context.")
 
         else:
-            contents.append(f"Analyze this script completely, understand its full context, and choose exact Wikipedia articles on the same topic:\n\n{script_text}")
+            contents.append(f"Analyze this script and choose exact matching Wikipedia articles:\n\n{script_text}")
 
         resp, used_model = generate_with_fallback(
             client, model_id, contents,
             types.GenerateContentConfig(system_instruction=system_prompt, response_mime_type="application/json", temperature=0.2),
         )
-        return json.loads(re.sub(r"^```json\s*|\s*```$", "", resp.text.strip())), used_model
+        parsed = json.loads(re.sub(r"^```json\s*|\s*```$", "", resp.text.strip()))
+        if is_script:
+            parsed["transcript"] = script_text
+        return parsed, used_model
     finally:
         if remote_file_name:
             try:
@@ -256,97 +289,103 @@ Return ONLY valid JSON with this exact schema:
                 pass
 
 
-# ---------- 3. STAGE 2 & 3: RESOLVE WIKIPEDIA ARTICLES & EXTRACT EVERY IMAGE, VIDEO & AUDIO ----------
+# ---------- 3. STAGE 2 & 3: FAST CACHED WIKIPEDIA MEDIA EXTRACTION (ALL IMAGES) ----------
 
-def resolve_wikipedia_article(title: str, lang: str = "en") -> dict | None:
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_single_wikipedia_article_with_all_media(title: str, lang: str = "en") -> dict | None:
+    """Resolves a Wikipedia article and extracts EVERY image, video, and audio using one pooled HTTPS session."""
     api_url = f"https://{lang}.wikipedia.org/w/api.php"
+    session = requests.Session()
+    session.headers.update(WIKI_HEADERS)
+
     try:
-        r = requests.get(
-            api_url,
-            params={
-                "action": "query",
-                "titles": title,
-                "redirects": 1,
-                "prop": "extracts|info|pageimages",
-                "exintro": 1,
-                "explaintext": 1,
-                "exsentences": 3,
-                "inprop": "url",
-                "piprop": "original|thumbnail",
-                "pithumbsize": 1200,
-                "format": "json",
-            },
-            headers=WIKI_HEADERS,
-            timeout=10,
-        )
-        if r.ok:
-            pages = (r.json().get("query") or {}).get("pages") or {}
-            for pid, page in pages.items():
-                if pid != "-1" and "missing" not in page:
-                    return {
-                        "lang": lang,
-                        "title": page.get("title", title),
-                        "url": page.get("fullurl", f"https://{lang}.wikipedia.org/wiki/{title.replace(' ', '_')}"),
-                        "summary": page.get("extract", ""),
-                        "original_image": page.get("original") or {},
-                        "thumb_image": page.get("thumbnail") or {},
-                    }
+        # 1. Resolve canonical article title
+        article = None
+        for search_try in range(2):
+            r = session.get(
+                api_url,
+                params={
+                    "action": "query",
+                    "titles": title,
+                    "redirects": 1,
+                    "prop": "extracts|info|pageimages",
+                    "exintro": 1,
+                    "explaintext": 1,
+                    "exsentences": 3,
+                    "inprop": "url",
+                    "piprop": "original|thumbnail",
+                    "pithumbsize": 1000,
+                    "format": "json",
+                },
+                timeout=8,
+            )
+            if r.ok:
+                pages = (r.json().get("query") or {}).get("pages") or {}
+                for pid, page in pages.items():
+                    if pid != "-1" and "missing" not in page:
+                        article = {
+                            "lang": lang,
+                            "title": page.get("title", title),
+                            "url": page.get("fullurl", f"https://{lang}.wikipedia.org/wiki/{title.replace(' ', '_')}"),
+                            "summary": page.get("extract", ""),
+                            "original_image": page.get("original") or {},
+                            "thumb_image": page.get("thumbnail") or {},
+                        }
+                        break
+            if article or search_try == 1:
+                break
 
-        sr = requests.get(
-            api_url,
-            params={"action": "query", "list": "search", "srsearch": title, "srlimit": 1, "format": "json"},
-            headers=WIKI_HEADERS,
-            timeout=10,
-        )
-        if sr.ok:
-            hits = (sr.json().get("query") or {}).get("search") or []
-            if hits and hits[0]["title"].lower() != title.lower():
-                return resolve_wikipedia_article(hits[0]["title"], lang)
-    except Exception:
-        pass
-    return None
+            sr = session.get(
+                api_url,
+                params={"action": "query", "list": "search", "srsearch": title, "srlimit": 1, "format": "json"},
+                timeout=8,
+            )
+            hits = ((sr.json().get("query") or {}).get("search") or []) if sr.ok else []
+            if not hits or hits[0]["title"].lower() == title.lower():
+                break
+            title = hits[0]["title"]
 
+        if not article:
+            return None
 
-def extract_all_media_from_wikipedia_page(article: dict) -> tuple[list[dict], list[dict], list[dict]]:
-    """Extracts EVERY image, video, and audio file present on this Wikipedia article — no width or filename filters."""
-    api_url = f"https://{article['lang']}.wikipedia.org/w/api.php"
-    images, videos, audios = [], [], []
-    seen_urls = set()
+        # 2. Extract EVERY embedded image, video, and audio file from this article
+        images, videos, audios = [], [], []
+        seen_urls = set()
 
-    # 1. Include main article lead/infobox image first
-    orig = article.get("original_image") or {}
-    thumb = article.get("thumb_image") or {}
-    if orig.get("source"):
-        seen_urls.add(orig["source"])
-        images.append({
-            "title": f"{article['title']} (Main Photo)",
-            "thumb_url": thumb.get("source") or orig["source"],
-            "full_url": orig["source"],
-            "desc_url": article["url"],
-            "article_title": article["title"],
-            "article_url": article["url"],
-            "width": orig.get("width") or 0,
-            "height": orig.get("height") or 0,
-            "is_lead": True,
-        })
+        orig = article.get("original_image") or {}
+        thumb = article.get("thumb_image") or {}
+        if orig.get("source"):
+            seen_urls.add(orig["source"])
+            images.append({
+                "title": f"{article['title']} (Main Photo)",
+                "thumb_url": thumb.get("source") or orig["source"],
+                "full_url": orig["source"],
+                "desc_url": article["url"],
+                "article_title": article["title"],
+                "article_url": article["url"],
+                "width": orig.get("width") or 0,
+                "height": orig.get("height") or 0,
+                "is_lead": True,
+            })
 
-    # 2. Paginate through ALL embedded files on the Wikipedia page
-    cont_params = {}
-    for _ in range(15):
-        try:
-            params = {
-                "action": "query",
-                "titles": article["title"],
-                "redirects": 1,
-                "generator": "images",
-                "gimlimit": "max",
-                "prop": "imageinfo",
-                "iiprop": "url|size|mime|mediatype",
-                "iiurlwidth": 1200,
-                "format": "json",
-                **cont_params,
-            }
-            r = requests.get(api_url, params=params, headers=WIKI_HEADERS, timeout=12)
+        cont_params = {}
+        for _ in range(10):
+            r = session.get(
+                api_url,
+                params={
+                    "action": "query",
+                    "titles": article["title"],
+                    "redirects": 1,
+                    "generator": "images",
+                    "gimlimit": "max",
+                    "prop": "imageinfo",
+                    "iiprop": "url|size|mime|mediatype",
+                    "iiurlwidth": 900,
+                    "format": "json",
+                    **cont_params,
+                },
+                timeout=10,
+            )
             if not r.ok:
                 break
             data = r.json()
@@ -381,9 +420,7 @@ def extract_all_media_from_wikipedia_page(article: dict) -> tuple[list[dict], li
                         "resolution": f"{width}x{height}" if width else "Original",
                         "size_mb": round(size_bytes / (1024 * 1024), 2) if size_bytes else 0,
                     })
-                    continue
-
-                if mtype == "AUDIO" or mime.startswith("audio/") or full_url.lower().endswith((".ogg", ".oga", ".mp3", ".wav", ".flac")):
+                elif mtype == "AUDIO" or mime.startswith("audio/") or full_url.lower().endswith((".ogg", ".oga", ".mp3", ".wav", ".flac")):
                     seen_urls.add(full_url)
                     audios.append({
                         "title": file_title,
@@ -394,9 +431,7 @@ def extract_all_media_from_wikipedia_page(article: dict) -> tuple[list[dict], li
                         "mime": mime,
                         "size_mb": round(size_bytes / (1024 * 1024), 2) if size_bytes else 0,
                     })
-                    continue
-
-                if (
+                elif (
                     mtype in ("BITMAP", "DRAWING")
                     or mime.startswith("image/")
                     or full_url.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".tif", ".tiff"))
@@ -418,12 +453,16 @@ def extract_all_media_from_wikipedia_page(article: dict) -> tuple[list[dict], li
                 cont_params = data["continue"]
             else:
                 break
-        except Exception:
-            break
 
-    # Put main photo and largest photos at the top of each article's gallery
-    images.sort(key=lambda x: (x["is_lead"], x["width"] * x["height"]), reverse=True)
-    return images, videos, audios
+        images.sort(key=lambda x: (x["is_lead"], x["width"] * x["height"]), reverse=True)
+        article["images"] = images
+        article["videos"] = videos
+        article["audios"] = audios
+        return article
+    except Exception:
+        return None
+    finally:
+        session.close()
 
 
 def gather_wikipedia_only_assets(analysis: dict) -> tuple[list[dict], list[dict], list[dict]]:
@@ -433,41 +472,36 @@ def gather_wikipedia_only_assets(analysis: dict) -> tuple[list[dict], list[dict]
     jobs = [(item.get("title", ""), item.get("why_relevant", ""), "en") for item in en_specs if item.get("title")]
     jobs += [(item.get("title", ""), item.get("why_relevant", ""), "hi") for item in hi_specs if item.get("title")]
 
-    articles, seen_articles = [], set()
+    articles, all_videos, all_audios = [], [], []
+    seen_articles, seen_vid, seen_aud = set(), set(), set()
 
-    def resolve_job(job):
+    def run_job(job):
         title, reason, lang = job
-        art = resolve_wikipedia_article(title, lang)
+        art = fetch_single_wikipedia_article_with_all_media(title, lang)
         if art:
+            # Copy dict so we don't mutate Streamlit's cached object
+            art = dict(art)
             art["why_relevant"] = reason
         return art
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for art in pool.map(resolve_job, jobs):
-            if art:
-                key = (art["lang"], art["title"].lower())
-                if key not in seen_articles:
-                    seen_articles.add(key)
-                    articles.append(art)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for art in pool.map(run_job, jobs):
+            if not art:
+                continue
+            key = (art["lang"], art["title"].lower())
+            if key in seen_articles:
+                continue
+            seen_articles.add(key)
+            articles.append(art)
 
-    all_videos, all_audios = [], []
-    seen_vid, seen_aud = set(), set()
-
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(extract_all_media_from_wikipedia_page, articles))
-
-    for art, (imgs, vids, auds) in zip(articles, results):
-        art["images"] = imgs
-        art["videos"] = vids
-        art["audios"] = auds
-        for v in vids:
-            if v["url"] not in seen_vid:
-                seen_vid.add(v["url"])
-                all_videos.append(v)
-        for a in auds:
-            if a["url"] not in seen_aud:
-                seen_aud.add(a["url"])
-                all_audios.append(a)
+            for v in art.get("videos", []):
+                if v["url"] not in seen_vid:
+                    seen_vid.add(v["url"])
+                    all_videos.append(v)
+            for a in art.get("audios", []):
+                if a["url"] not in seen_aud:
+                    seen_aud.add(a["url"])
+                    all_audios.append(a)
 
     return articles, all_videos, all_audios
 
@@ -517,7 +551,8 @@ if st.button("Transcribe, Understand Context & Extract All Wikipedia Media", typ
         st.warning("Paste a script first.")
         st.stop()
 
-    with st.spinner("Step 1/2: Transcribing video and analyzing full context..."):
+    t0 = time.perf_counter()
+    with st.spinner("Step 1/2: Analyzing context and choosing exact Wikipedia articles..."):
         try:
             analysis, used_model = transcribe_and_analyze_context(
                 api_key, model_id, input_mode, url.strip(), script_text.strip(), uploaded_file, output_lang
@@ -525,9 +560,12 @@ if st.button("Transcribe, Understand Context & Extract All Wikipedia Media", typ
         except Exception as e:
             st.error(f"Transcription / Analysis error: {e}")
             st.stop()
+    ai_seconds = round(time.perf_counter() - t0, 1)
 
+    t1 = time.perf_counter()
     with st.spinner("Step 2/2: Fetching matched Wikipedia articles and extracting every image, video & audio..."):
         articles, wiki_videos, wiki_audios = gather_wikipedia_only_assets(analysis)
+    wiki_seconds = round(time.perf_counter() - t1, 1)
 
     st.session_state["last_result"] = {
         "analysis": analysis,
@@ -535,6 +573,8 @@ if st.button("Transcribe, Understand Context & Extract All Wikipedia Media", typ
         "articles": articles,
         "wiki_videos": wiki_videos,
         "wiki_audios": wiki_audios,
+        "ai_seconds": ai_seconds,
+        "wiki_seconds": wiki_seconds,
     }
 
 if "last_result" in st.session_state:
@@ -549,8 +589,8 @@ if "last_result" in st.session_state:
 
     st.subheader(analysis.get("headline", "Context & Wikipedia Assets Ready"))
     st.caption(
-        f"Model: **{used_model}** | Matched Wikipedia Articles: **{len(articles)}** | "
-        f"Total Wikipedia Images: **{total_images}** | Videos: **{len(wiki_videos)}** | Audio: **{len(wiki_audios)}**"
+        f"Model: **{used_model}** | Speed: **AI {res['ai_seconds']}s • Wikipedia {res['wiki_seconds']}s** | "
+        f"Articles: **{len(articles)}** | Total Images: **{total_images}** | Videos: **{len(wiki_videos)}** | Audio: **{len(wiki_audios)}**"
     )
 
     tab1, tab2, tab3, tab4 = st.tabs([
@@ -561,11 +601,11 @@ if "last_result" in st.session_state:
     ])
 
     with tab1:
-        st.markdown("### Full Video Transcript")
-        st.text_area("Verbatim Transcript", analysis.get("transcript", ""), height=220)
+        st.markdown("### Script / Video Transcript")
+        st.text_area("Transcript / Script", analysis.get("transcript", ""), height=200)
 
         if analysis.get("on_screen_text_and_visuals"):
-            st.markdown("### On-Screen Text & Visual Cues")
+            st.markdown("### Key Entities & Visual Cues")
             for item in analysis["on_screen_text_and_visuals"]:
                 st.markdown(f"- {item}")
 
@@ -600,23 +640,24 @@ if "last_result" in st.session_state:
         if total_images == 0:
             st.info("None of the matched Wikipedia articles contain any images.")
         else:
-            for art in articles:
+            st.caption("Click any article below to expand all images from that Wikipedia page (collapsed by default after the first article so the page loads fast).")
+            for idx, art in enumerate(articles):
                 imgs = art.get("images", [])
                 if not imgs:
                     continue
                 lang_tag = "EN" if art["lang"] == "en" else "HI"
-                st.markdown(f"### [{art['title']}]({art['url']}) `{lang_tag}` — {len(imgs)} images")
-                cols = st.columns(4)
-                for i, img in enumerate(imgs):
-                    with cols[i % 4]:
-                        try:
-                            st.image(img["thumb_url"], use_container_width=True)
-                        except Exception:
-                            st.caption("Preview unavailable — use download link below")
-                        dims = f"{img['width']}×{img['height']} px" if img.get("width") else ""
-                        st.caption(f"{img['title']} ({dims})")
-                        st.markdown(f"[Download Original]({img['full_url']}) | [File Page]({img['desc_url']})")
-                st.divider()
+                with st.expander(f"{art['title']} [{lang_tag}] — {len(imgs)} images", expanded=(idx == 0)):
+                    st.markdown(f"[Open Wikipedia Article]({art['url']})")
+                    cols = st.columns(4)
+                    for i, img in enumerate(imgs):
+                        with cols[i % 4]:
+                            try:
+                                st.image(img["thumb_url"], use_container_width=True)
+                            except Exception:
+                                st.caption("Preview unavailable — use download link below")
+                            dims = f"{img['width']}×{img['height']} px" if img.get("width") else ""
+                            st.caption(f"{img['title']} ({dims})")
+                            st.markdown(f"[Download Original]({img['full_url']}) | [File Page]({img['desc_url']})")
 
     with tab4:
         st.markdown("### Videos on Matched Wikipedia Pages")
