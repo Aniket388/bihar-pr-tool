@@ -476,7 +476,7 @@ Return ONLY valid JSON with this exact schema:
             else:
                 raise first_err
 
-       raw_out = resp.text.strip()
+        raw_out = resp.text.strip()
         m_json = re.search(r"\{.*\}", raw_out, re.DOTALL)
         json_text = m_json.group(0) if m_json else raw_out
         try:
