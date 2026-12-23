@@ -1,7 +1,4 @@
 streamlit
 google-genai
 requests
-beautifulsoup4
 youtube-transcript-api
-yt-dlp
-ddgs
