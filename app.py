@@ -19,15 +19,10 @@ try:
 except Exception:
     yt_dlp = None
 
-try:
-    from ddgs import DDGS
-except Exception:
-    DDGS = None
-
 st.set_page_config(page_title="Bihar PR Agency Studio", layout="wide")
 
 WIKI_HEADERS = {
-    "User-Agent": "BiharPRAgencyStudio/5.0 (https://streamlit.app; contact@biharpr.local)"
+    "User-Agent": "BiharPRAgencyStudio/5.1 (https://streamlit.app; contact@biharpr.local)"
 }
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
@@ -85,7 +80,6 @@ def detect_input(raw_text: str) -> tuple[str, str]:
     text = (raw_text or "").strip()
     if not text:
         return "empty", ""
-    # Check if input is primarily a single URL
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     first = lines[0]
     if len(lines) == 1 and re.match(r"^https?://\S+$", first, re.IGNORECASE):
@@ -183,11 +177,9 @@ def extract_x_post(url: str) -> dict:
 
 
 def extract_social_or_web_post(url: str, platform_label: str) -> dict:
-    """Extracts text, caption, images, and direct video URL from Instagram, Facebook, Threads, or Web links."""
     title, desc, body, author = "", "", "", urlparse(url).netloc
     video_urls, photo_urls = [], []
 
-    # 1. Try yt-dlp metadata extraction first (works on many public Reels/FB/IG/Web videos)
     if yt_dlp:
         try:
             opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
@@ -199,7 +191,6 @@ def extract_social_or_web_post(url: str, platform_label: str) -> dict:
                     author = info.get("uploader") or info.get("channel") or author
                     if info.get("thumbnail"):
                         photo_urls.append(info["thumbnail"])
-                    # Grab smallest mp4 with audio (<20MB ideally) for fast transcription
                     for f in reversed(info.get("formats") or []):
                         if f.get("url") and f.get("ext") == "mp4" and (f.get("acodec") or "none") != "none":
                             video_urls.append(f["url"])
@@ -207,7 +198,6 @@ def extract_social_or_web_post(url: str, platform_label: str) -> dict:
         except Exception:
             pass
 
-    # 2. Parse HTML OpenGraph tags & body text
     try:
         r = requests.get(url, headers=BROWSER_HEADERS, timeout=10)
         if r.ok:
@@ -264,7 +254,7 @@ def upload_media_bytes_to_gemini(client: genai.Client, data: bytes, mime_type: s
             os.remove(tmp_path)
 
 
-# ---------- 2. STAGE 1: COMPLETE BIHAR PR AGENCY ANALYSIS (SINGLE GEMINI CALL) ----------
+# ---------- 2. STAGE 1: COMPLETE BIHAR PR AGENCY ANALYSIS ----------
 
 def analyze_for_bihar_pr_agency(
     api_key: str,
@@ -296,7 +286,7 @@ def analyze_for_bihar_pr_agency(
     )
 
     system_prompt = f"""
-You are the Chief Strategy Director & Lead Video Producer for a top Political & Governance PR Agency in Patna, Bihar, focused on positioning Bihar development and Bihar Chief Minister Samrat Choudhary (Bihar's 24th CM and first BJP CM, sworn in April 2026) positively for Bihar audiences.
+You are the Chief Strategy Director & Lead Video Producer for a top Political & Governance PR Agency in Patna, Bihar, focused on positioning Bihar development and Bihar Chief Minister Samrat Choudhary positively for Bihar audiences.
 
 YOUR MISSION:
 1. Analyze EVERY detail of the input: spoken words (video/audio), EVERY piece of text inside images/banners/thumbnails (Hindi Devanagari + English OCR), captions, and context.
@@ -305,10 +295,10 @@ YOUR MISSION:
    - 5 scroll-stopping Viral Hooks (Hindi/Hinglish + English)
    - Ready-to-paste Video Title, Description, Instagram/FB Caption, X Post, and Hashtags
    - Concrete Benefits for Bihar & the People of Bihar (districts, youth, farmers, women, economy, infrastructure)
-   - Dedicated CM Samrat Choudhary Positive Positioning Playbook (how to portray the CM positively—decisive leadership, Bihar-first vision, NDA coordination, visual/editing tips, talking points, and calm fact-based counters to likely opposition critiques)
+   - Dedicated CM Samrat Choudhary Positive Positioning Playbook (how to portray the CM positively, talking points, visual/editing cues, and fact-based counters)
    - Tight Scene-by-Scene Editing Blueprint
-   - 5 to 6 exact English Wikipedia articles (+ up to 2 Hindi Wikipedia articles) to pull high-res photos/media
-   - Categorized short search queries (2-4 words each) for Topic, Subject, Place, and People to find related social media videos.
+   - 5 to 6 exact English Wikipedia articles (+ up to 2 Hindi Wikipedia articles) to pull all photos/media
+   - Categorized SHORT search queries (2-4 words each) for Topic, Subject, Place, and People to pull real Instagram, Facebook, Reddit, X, Threads & YouTube videos.
 
 Output language for PR copy/analysis: {output_lang} (keep Wikipedia English titles and search queries in concise English/Hinglish). Never invent budget figures not present in the source; flag unverified stats as "Verify with IPRD Bihar".
 
@@ -365,7 +355,6 @@ Return ONLY valid JSON with this exact schema:
     use_url_context_tool = False
 
     try:
-        # Handle Link Input
         if input_kind == "youtube":
             canonical_yt, video_id = normalize_youtube_url(raw_input)
             source_data["platform"] = "YouTube"
@@ -439,7 +428,6 @@ Return ONLY valid JSON with this exact schema:
                 f"Analyze this script thoroughly and generate the complete Bihar PR Agency Video Production Kit:\n\n{raw_input}"
             )
 
-        # Attach any user-uploaded video, audio, or screenshots (works alongside links or scripts!)
         for f in uploaded_files or []:
             fbytes = f.getvalue()
             mime = f.type or "application/octet-stream"
@@ -456,7 +444,6 @@ Return ONLY valid JSON with this exact schema:
             raise ValueError("Please paste a link, paste a script, or upload a media file.")
 
         if use_url_context_tool:
-            # Free URL Context tool (note: cannot pair with response_mime_type=application/json)
             cfg = types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 tools=[types.Tool(url_context=types.UrlContext())],
@@ -470,7 +457,6 @@ Return ONLY valid JSON with this exact schema:
         try:
             resp, used_model = generate_with_fallback(client, model_id, contents, cfg)
         except Exception as first_err:
-            # YouTube fallback to auto-captions if direct video preview fails on a video
             if input_kind == "youtube":
                 canonical_yt, video_id = normalize_youtube_url(raw_input)
                 captions = fetch_youtube_captions_fallback(video_id)
@@ -487,7 +473,6 @@ Return ONLY valid JSON with this exact schema:
                 raise first_err
 
         raw_out = resp.text.strip()
-        # Extract JSON block cleanly even if url_context returned markdown fences
         m_json = re.search(r"\{.*\}", raw_out, re.DOTALL)
         parsed = json.loads(m_json.group(0) if m_json else raw_out)
         if is_script_only:
@@ -669,7 +654,7 @@ def gather_wikipedia_assets(analysis: dict) -> tuple[list[dict], list[dict], lis
     return articles, all_videos, all_audios
 
 
-# ---------- 4. STAGE 2B: ZERO-EXTRA-KEY SOCIAL VIDEO FINDER (GEMINI GROUNDING + DIRECT YOUTUBE/REDDIT + GENTLE SOCIAL) ----------
+# ---------- 4. STAGE 2B: DIRECT YOUTUBE ($0) + HIDDEN SERPER GOOGLE SEARCH (INSTA, FB, REDDIT, X, THREADS) ----------
 
 def canonical_youtube_key(url: str) -> tuple[str, str, str] | None:
     parsed = urlparse(url)
@@ -728,31 +713,27 @@ def canonical_facebook_video_key(url: str) -> tuple[str, str, str] | None:
     return None
 
 
-def resolve_redirect_url(uri: str) -> str:
-    """Resolves Gemini vertexaisearch grounding redirect URLs to the real destination URL without downloading the page."""
-    if "vertexaisearch.cloud.google.com" not in uri:
-        return uri
-    try:
-        r = requests.head(uri, headers=BROWSER_HEADERS, allow_redirects=False, timeout=5)
-        loc = r.headers.get("Location")
-        if loc:
-            return loc
-        r2 = requests.get(uri, headers=BROWSER_HEADERS, allow_redirects=False, stream=True, timeout=5)
-        return r2.headers.get("Location") or uri
-    except Exception:
-        return uri
+def canonical_reddit_key(url: str) -> tuple[str, str, str] | None:
+    m = re.search(r"reddit\.com/r/([^/]+)/comments/([a-z0-9]+)", url, re.IGNORECASE)
+    if not m:
+        return None
+    sub, pid = m.group(1), m.group(2)
+    return pid, f"https://www.reddit.com/r/{sub}/comments/{pid}/", f"r/{sub}"
+
+
+def canonical_threads_key(url: str) -> tuple[str, str, str] | None:
+    m = re.search(r"threads\.(?:net|com)/@?([^/]+)/post/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
+    if not m:
+        return None
+    handle, code = m.group(1), m.group(2)
+    return code, f"https://www.threads.net/@{handle}/post/{code}", f"@{handle}"
 
 
 def search_youtube_direct_keyless(query: str, max_results: int = 8) -> list[dict]:
-    """Direct keyless YouTube search (parses ytInitialData JSON — fast & reliable on cloud IPs)."""
+    """Direct keyless YouTube search — costs 0 Serper credits."""
     found = []
     try:
-        r = requests.get(
-            "https://www.youtube.com/results",
-            params={"search_query": query},
-            headers=BROWSER_HEADERS,
-            timeout=8,
-        )
+        r = requests.get("https://www.youtube.com/results", params={"search_query": query}, headers=BROWSER_HEADERS, timeout=8)
         if not r.ok:
             return []
         m = re.search(r"var ytInitialData\s*=\s*(\{.*?\});</script>", r.text)
@@ -767,23 +748,22 @@ def search_youtube_direct_keyless(query: str, max_results: int = 8) -> list[dict
             .get("contents", [])
         )
         for sec in sections:
-            items = sec.get("itemSectionRenderer", {}).get("contents", [])
-            for it in items:
+            for it in sec.get("itemSectionRenderer", {}).get("contents", []):
                 vr = it.get("videoRenderer")
                 if not vr or not vr.get("videoId"):
                     continue
                 vid = vr["videoId"]
                 title_runs = (vr.get("title") or {}).get("runs") or []
-                title = title_runs[0].get("text", "") if title_runs else ""
                 ch_runs = (vr.get("ownerText") or {}).get("runs") or []
-                channel = ch_runs[0].get("text", "") if ch_runs else ""
-                dur = (vr.get("lengthText") or {}).get("simpleText", "")
-                pub = (vr.get("publishedTimeText") or {}).get("simpleText", "")
-                views = (vr.get("shortViewCountText") or {}).get("simpleText", "")
                 found.append({
                     "link": f"https://www.youtube.com/watch?v={vid}",
-                    "title": title or "YouTube Video",
-                    "meta": " • ".join(x for x in (dur, channel, views, pub) if x),
+                    "title": title_runs[0].get("text", "") if title_runs else "YouTube Video",
+                    "meta": " • ".join(x for x in (
+                        (vr.get("lengthText") or {}).get("simpleText", ""),
+                        ch_runs[0].get("text", "") if ch_runs else "",
+                        (vr.get("shortViewCountText") or {}).get("simpleText", ""),
+                        (vr.get("publishedTimeText") or {}).get("simpleText", ""),
+                    ) if x),
                     "thumb": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg",
                 })
                 if len(found) >= max_results:
@@ -793,114 +773,77 @@ def search_youtube_direct_keyless(query: str, max_results: int = 8) -> list[dict
     return found
 
 
-def search_reddit_videos_keyless(query: str, max_results: int = 6) -> list[dict]:
-    """Direct keyless Reddit public search — keeps ONLY confirmed video posts."""
-    found = []
+def serper_search(serper_key: str, endpoint: str, query: str) -> list[dict]:
+    """Always requests num=10 so each query uses strictly 1 free Serper credit."""
     try:
-        r = requests.get(
-            "https://www.reddit.com/search.json",
-            params={"q": query, "sort": "relevance", "limit": 25},
-            headers=WIKI_HEADERS,
-            timeout=7,
+        r = requests.post(
+            f"https://google.serper.dev/{endpoint}",
+            headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
+            json={"q": query, "gl": "in", "hl": "en", "num": 10},
+            timeout=10,
         )
         if not r.ok:
             return []
-        for child in (r.json().get("data") or {}).get("children") or []:
-            p = child.get("data") or {}
-            domain = (p.get("domain") or "").lower()
-            is_vid = bool(
-                p.get("is_video")
-                or p.get("post_hint") in ("hosted:video", "rich:video")
-                or (p.get("media") or {}).get("reddit_video")
-                or any(d in domain for d in ("v.redd.it", "youtube.com", "youtu.be", "streamable.com"))
-            )
-            if not is_vid:
-                continue
-            permalink = p.get("permalink")
-            if not permalink:
-                continue
-            thumb = p.get("thumbnail") if str(p.get("thumbnail", "")).startswith("http") else ""
-            sub = p.get("subreddit_name_prefixed") or "Reddit"
-            found.append({
-                "id": f"rd_{p.get('id', hash(permalink))}",
-                "link": f"https://www.reddit.com{permalink}",
-                "title": p.get("title") or "Reddit Video",
-                "meta": f"{sub} • Verified Video",
-                "thumb": thumb,
-            })
-            if len(found) >= max_results:
-                break
+        data = r.json()
+        raw_items = data.get("videos" if endpoint == "videos" else "organic") or []
+        return [
+            {
+                "link": it.get("link", ""),
+                "title": (it.get("title") or "").strip(),
+                "date": it.get("date", ""),
+                "duration": it.get("duration", ""),
+                "channel": it.get("channel") or it.get("source") or "",
+                "thumb": it.get("imageUrl") or it.get("thumbnailUrl") or "",
+                "from_video_tab": endpoint == "videos",
+            }
+            for it in raw_items
+            if it.get("link")
+        ]
+    except Exception:
+        return []
+
+
+def verify_x_video_post(url: str, fallback_title: str, category: str, category_label: str, from_video_tab: bool, thumb: str = "") -> dict | None:
+    m = re.search(r"(?:x|twitter)\.com/([^/]+)/status/(\d+)", url)
+    if not m:
+        return None
+    user, tweet_id = m.group(1), m.group(2)
+    try:
+        r = requests.get(f"https://api.fxtwitter.com/{user}/status/{tweet_id}", headers=WIKI_HEADERS, timeout=5)
+        if r.ok:
+            tweet = r.json().get("tweet") or r.json().get("status") or {}
+            videos = (tweet.get("media") or {}).get("videos") or []
+            q_videos = ((tweet.get("quote") or {}).get("media") or {}).get("videos") or []
+            if videos or q_videos:
+                vid = videos[0] if videos else q_videos[0]
+                handle = (tweet.get("author") or {}).get("screen_name") or user
+                raw_text = re.sub(r"\s+", " ", (tweet.get("text") or fallback_title or "")).strip()
+                title = (raw_text[:115] + "...") if len(raw_text) > 115 else (raw_text or f"X Video by @{handle}")
+                dur = vid.get("duration")
+                dur_str = f"{int(dur)}s" if isinstance(dur, (int, float)) and dur > 0 else "Video"
+                views = tweet.get("views")
+                meta = f"@{handle} • {dur_str}" + (f" • {views:,} views" if isinstance(views, int) else "")
+                return {
+                    "id": f"x_{tweet_id}", "platform": "X (Twitter)",
+                    "category": category, "category_label": category_label,
+                    "title": title, "url": f"https://x.com/{handle}/status/{tweet_id}",
+                    "meta": meta, "thumb": vid.get("thumbnail_url") or thumb,
+                }
+            return None
     except Exception:
         pass
-    return found
-
-
-def search_via_gemini_grounding(api_key: str, buckets: dict) -> tuple[list[dict], bool]:
-    """
-    Uses ONLY the user's Gemini API key with built-in Google Search Grounding (free on eligible gemini-2.5-flash-lite keys).
-    Returns real resolved URLs from Google Search across Instagram, Facebook, YouTube, Reddit, X, and Threads.
-    """
-    q_topic = (buckets["Topic"]["queries"] or [""])[0]
-    q_people = (buckets["People"]["queries"] or [q_topic])[0]
-    q_place = (buckets["Place"]["queries"] or [q_topic])[0]
-
-    prompt = (
-        f"Use Google Search to find real, recent video posts and reels about '{q_topic}' (also covering '{q_people}' and '{q_place}').\n"
-        f"Specifically search across:\n"
-        f"1) site:instagram.com/reel {q_topic}\n"
-        f"2) site:facebook.com/reel {q_topic} OR site:facebook.com/watch {q_topic}\n"
-        f"3) site:youtube.com {q_topic}\n"
-        f"4) site:x.com {q_topic} video AND site:reddit.com {q_topic} video\n"
-        "List the real titles and exact video URLs you found."
-    )
-
-    client = genai.Client(api_key=api_key)
-    raw_candidates = []
-    grounded_ok = False
-
-    # Try gemini-2.5-flash-lite first (free Google Search Grounding on eligible keys), then 3.5-flash-lite (works if Tier 1)
-    for g_model in ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"):
-        try:
-            resp = client.models.generate_content(
-                model=g_model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    tools=[types.Tool(google_search=types.GoogleSearch())],
-                ),
-            )
-            grounded_ok = True
-            # 1. Extract URLs from official grounding_metadata.grounding_chunks
-            cands = getattr(resp, "candidates", None) or []
-            if cands:
-                gm = getattr(cands[0], "grounding_metadata", None)
-                chunks = getattr(gm, "grounding_chunks", None) or []
-                for ch in chunks:
-                    web = getattr(ch, "web", None)
-                    if web and getattr(web, "uri", None):
-                        raw_candidates.append((web.uri, getattr(web, "title", "") or ""))
-            # 2. Also capture any direct URLs written in text
-            for u in re.findall(r"https?://[^\s\)\]>\"']+", resp.text or ""):
-                raw_candidates.append((u.rstrip(".,;)"), ""))
-            break
-        except Exception:
-            continue
-
-    if not raw_candidates:
-        return [], grounded_ok
-
-    # Resolve all vertexaisearch redirects in parallel
-    resolved = []
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        futs = [(ttl, pool.submit(resolve_redirect_url, uri)) for uri, ttl in raw_candidates[:25]]
-        for ttl, fut in futs:
-            real_url = fut.result()
-            if real_url and "vertexaisearch.cloud.google.com" not in real_url:
-                resolved.append({"link": real_url, "title": ttl})
-    return resolved, grounded_ok
+    if from_video_tab:
+        return {
+            "id": f"x_{tweet_id}", "platform": "X (Twitter)",
+            "category": category, "category_label": category_label,
+            "title": fallback_title or f"X Video by @{user}",
+            "url": f"https://x.com/{user}/status/{tweet_id}",
+            "meta": f"@{user} • Video", "thumb": thumb,
+        }
+    return None
 
 
 def search_google_news_rss_keyless(query: str, max_results: int = 6) -> list[dict]:
-    """100% free, zero-key, never-blocked India news feed for PR reference & fact links."""
     items = []
     try:
         r = requests.get(
@@ -921,88 +864,6 @@ def search_google_news_rss_keyless(query: str, max_results: int = 6) -> list[dic
     except Exception:
         pass
     return items
-
-
-def search_gentle_social_fallback(buckets: dict) -> list[dict]:
-    """Gentle 4-query fallback (no burst!) so shared cloud IPs avoid immediate rate limits."""
-    if not DDGS:
-        return []
-    q_topic = (buckets["Topic"]["queries"] or [""])[0]
-    q_people = (buckets["People"]["queries"] or [q_topic])[0]
-    queries = [
-        ("Topic", f"site:instagram.com/reel {q_topic}"),
-        ("People", f"site:instagram.com/reel {q_people}"),
-        ("Topic", f"site:facebook.com/reel {q_topic}"),
-        ("Topic", f"site:x.com {q_topic}"),
-    ]
-    hits = []
-    for cat, q in queries:
-        if not q.strip():
-            continue
-        try:
-            res = DDGS(timeout=6).text(q, region="in-en", max_results=6) or []
-            for h in res:
-                if h.get("href"):
-                    hits.append({"link": h["href"], "title": h.get("title", ""), "default_cat": cat})
-            time.sleep(0.5)
-        except Exception:
-            continue
-    return hits
-
-
-def verify_x_video_post(url: str, fallback_title: str, category: str, category_label: str) -> dict | None:
-    m = re.search(r"(?:x|twitter)\.com/([^/]+)/status/(\d+)", url)
-    if not m:
-        return None
-    user, tweet_id = m.group(1), m.group(2)
-    try:
-        r = requests.get(f"https://api.fxtwitter.com/{user}/status/{tweet_id}", headers=WIKI_HEADERS, timeout=5)
-        if not r.ok:
-            return None
-        tweet = r.json().get("tweet") or r.json().get("status") or {}
-        videos = (tweet.get("media") or {}).get("videos") or []
-        q_videos = ((tweet.get("quote") or {}).get("media") or {}).get("videos") or []
-        if not videos and not q_videos:
-            return None
-        vid = videos[0] if videos else q_videos[0]
-        handle = (tweet.get("author") or {}).get("screen_name") or user
-        raw_text = re.sub(r"\s+", " ", (tweet.get("text") or fallback_title or "")).strip()
-        title = (raw_text[:115] + "...") if len(raw_text) > 115 else (raw_text or f"X Video by @{handle}")
-        dur = vid.get("duration")
-        dur_str = f"{int(dur)}s" if isinstance(dur, (int, float)) and dur > 0 else "Video"
-        views = tweet.get("views")
-        meta = f"@{handle} • {dur_str}" + (f" • {views:,} views" if isinstance(views, int) else "")
-        return {
-            "id": f"x_{tweet_id}", "platform": "X (Twitter)",
-            "category": category, "category_label": category_label,
-            "title": title, "url": f"https://x.com/{handle}/status/{tweet_id}",
-            "meta": meta, "thumb": vid.get("thumbnail_url") or "",
-        }
-    except Exception:
-        return None
-
-
-def verify_threads_video_post(url: str, fallback_title: str, category: str, category_label: str) -> dict | None:
-    m = re.search(r"threads\.(?:net|com)/@?([^/]+)/post/([A-Za-z0-9_-]+)", url)
-    if not m:
-        return None
-    handle, code = m.group(1), m.group(2)
-    try:
-        r = requests.get(url, headers=BROWSER_HEADERS, timeout=4)
-        if not r.ok:
-            return None
-        html = r.text
-        if 'property="og:video"' not in html and '"video_versions"' not in html and '"is_video":true' not in html:
-            return None
-        return {
-            "id": f"th_{code}", "platform": "Threads",
-            "category": category, "category_label": category_label,
-            "title": fallback_title or f"Threads Video by @{handle}",
-            "url": f"https://www.threads.net/@{handle}/post/{code}",
-            "meta": f"@{handle} • Verified Video", "thumb": "",
-        }
-    except Exception:
-        return None
 
 
 def normalize_buckets(analysis: dict) -> dict[str, dict]:
@@ -1034,8 +895,11 @@ def assign_best_category(title: str, default_cat: str, buckets: dict) -> tuple[s
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def gather_all_social_videos_zero_extra_keys(buckets_json: str, exclude_url: str, api_key: str) -> tuple[list[dict], list[dict], str]:
-    """Runs 100% with ONLY the user's Gemini API key + keyless native endpoints."""
+def gather_all_social_videos(buckets_json: str, exclude_url: str, serper_key: str) -> tuple[list[dict], list[dict], str]:
+    """
+    Combines direct keyless YouTube (0 credits) + 5 ultra-lean hidden Serper Google queries
+    for exact Chrome results on Instagram, Facebook, Threads, Reddit, and X.
+    """
     buckets = json.loads(buckets_json)
     exclude_norm = exclude_url.strip().rstrip("/").lower()
 
@@ -1044,23 +908,37 @@ def gather_all_social_videos_zero_extra_keys(buckets_json: str, exclude_url: str
     q_place = (buckets["Place"]["queries"] or [q_topic])[0]
     q_people = (buckets["People"]["queries"] or [q_topic])[0]
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        f_ground = pool.submit(search_via_gemini_grounding, api_key, buckets)
+    serper_jobs = [
+        ("search", "Topic", f"site:instagram.com/reel {q_topic}"),
+        ("search", "People", f"site:instagram.com/reel {q_people}"),
+        ("search", "Topic", f"(site:facebook.com/reel OR site:facebook.com/watch OR site:facebook.com/videos) {q_topic}"),
+        ("videos", "Subject", f"(site:reddit.com OR site:threads.net OR site:threads.com OR site:x.com) {q_topic}"),
+        ("search", "People", f"site:x.com {q_topic}"),
+    ]
+
+    serper_hits = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
         f_yt_t = pool.submit(search_youtube_direct_keyless, q_topic, 8)
         f_yt_p = pool.submit(search_youtube_direct_keyless, f"{q_people} {q_place}".strip(), 6)
-        f_rd = pool.submit(search_reddit_videos_keyless, q_topic, 6)
         f_news = pool.submit(search_google_news_rss_keyless, q_topic, 6)
-        f_ddgs = pool.submit(search_gentle_social_fallback, buckets)
 
-        grounded_hits, grounded_ok = f_ground.result()
+        f_serper = []
+        if serper_key:
+            for ep, cat, q in serper_jobs:
+                if q.strip():
+                    f_serper.append((cat, pool.submit(serper_search, serper_key, ep, q)))
+
         yt_topic_hits = f_yt_t.result()
         yt_people_hits = f_yt_p.result()
-        reddit_hits = f_rd.result()
         news_items = f_news.result()
-        ddgs_hits = f_ddgs.result()
+
+        for cat, fut in f_serper:
+            for h in fut.result():
+                h["default_cat"] = cat
+                serper_hits.append(h)
 
     results_by_id = {}
-    x_candidates, th_candidates = {}, {}
+    x_candidates = {}
 
     def add_item(item: dict):
         if item["url"].rstrip("/").lower() == exclude_norm:
@@ -1068,7 +946,7 @@ def gather_all_social_videos_zero_extra_keys(buckets_json: str, exclude_url: str
         if item["id"] not in results_by_id:
             results_by_id[item["id"]] = item
 
-    # 1. Add Direct Keyless YouTube Results
+    # 1. Direct Keyless YouTube
     for default_cat, batch in (("Topic", yt_topic_hits), ("People", yt_people_hits)):
         for hit in batch:
             yt = canonical_youtube_key(hit["link"])
@@ -1082,34 +960,15 @@ def gather_all_social_videos_zero_extra_keys(buckets_json: str, exclude_url: str
                 "meta": hit.get("meta", "Video"), "thumb": hit.get("thumb", yt[2]),
             })
 
-    # 2. Add Direct Keyless Verified Reddit Videos
-    for hit in reddit_hits:
-        cat, lbl = assign_best_category(hit["title"], "Subject", buckets)
-        add_item({
-            "id": hit["id"], "platform": "Reddit",
-            "category": cat, "category_label": lbl,
-            "title": hit["title"], "url": hit["link"],
-            "meta": hit["meta"], "thumb": hit.get("thumb", ""),
-        })
-
-    # 3. Classify Gemini Grounded Google URLs + Gentle Social Hits across ALL platforms
-    for hit in grounded_hits + ddgs_hits:
-        link = hit.get("link") or ""
-        title = (hit.get("title") or "").strip()
-        default_cat = hit.get("default_cat", "Topic")
+    # 2. Exact Live Google Results (Instagram, Facebook, Reddit, Threads, X)
+    for hit in serper_hits:
+        link = hit["link"]
+        title = hit["title"]
         if not link or link.rstrip("/").lower() == exclude_norm:
             continue
-        cat, lbl = assign_best_category(title or link, default_cat, buckets)
-
-        yt = canonical_youtube_key(link)
-        if yt:
-            add_item({
-                "id": f"yt_{yt[0]}", "platform": "YouTube",
-                "category": cat, "category_label": lbl,
-                "title": title or "YouTube Video", "url": yt[1],
-                "meta": "Short" if "/shorts/" in yt[1] else "Video", "thumb": yt[2],
-            })
-            continue
+        cat, lbl = assign_best_category(title or link, hit["default_cat"], buckets)
+        meta_parts = [hit.get("duration"), hit.get("channel"), hit.get("date")]
+        thumb = hit.get("thumb", "")
 
         ig = canonical_instagram_video_key(link)
         if ig:
@@ -1117,7 +976,7 @@ def gather_all_social_videos_zero_extra_keys(buckets_json: str, exclude_url: str
                 "id": f"ig_{ig[0]}", "platform": "Instagram",
                 "category": cat, "category_label": lbl,
                 "title": title or ig[2], "url": ig[1],
-                "meta": ig[2], "thumb": "",
+                "meta": " • ".join(x for x in [ig[2], *meta_parts] if x), "thumb": thumb,
             })
             continue
 
@@ -1127,44 +986,73 @@ def gather_all_social_videos_zero_extra_keys(buckets_json: str, exclude_url: str
                 "id": f"fb_{fb[0]}", "platform": "Facebook",
                 "category": cat, "category_label": lbl,
                 "title": title or fb[2], "url": fb[1],
-                "meta": fb[2], "thumb": "",
+                "meta": " • ".join(x for x in [fb[2], *meta_parts] if x), "thumb": thumb,
+            })
+            continue
+
+        rd = canonical_reddit_key(link)
+        if rd and hit["from_video_tab"]:
+            add_item({
+                "id": f"rd_{rd[0]}", "platform": "Reddit",
+                "category": cat, "category_label": lbl,
+                "title": title or f"Reddit Video ({rd[2]})", "url": rd[1],
+                "meta": " • ".join(x for x in [rd[2], "Video", *meta_parts] if x), "thumb": thumb,
+            })
+            continue
+
+        th = canonical_threads_key(link)
+        if th and hit["from_video_tab"]:
+            add_item({
+                "id": f"th_{th[0]}", "platform": "Threads",
+                "category": cat, "category_label": lbl,
+                "title": title or f"Threads Video ({th[2]})", "url": th[1],
+                "meta": " • ".join(x for x in [th[2], "Video", *meta_parts] if x), "thumb": thumb,
             })
             continue
 
         m_x = re.search(r"(?:x|twitter)\.com/([^/]+)/status/(\d+)", link)
         if m_x and m_x.group(2) not in x_candidates:
-            x_candidates[m_x.group(2)] = (link, title, cat, lbl)
+            x_candidates[m_x.group(2)] = (link, title, cat, lbl, hit["from_video_tab"], thumb)
             continue
 
-        m_th = re.search(r"threads\.(?:net|com)/@?([^/]+)/post/([A-Za-z0-9_-]+)", link)
-        if m_th and m_th.group(2) not in th_candidates:
-            th_candidates[m_th.group(2)] = (link, title, cat, lbl)
+        yt = canonical_youtube_key(link)
+        if yt:
+            add_item({
+                "id": f"yt_{yt[0]}", "platform": "YouTube",
+                "category": cat, "category_label": lbl,
+                "title": title or "YouTube Video", "url": yt[1],
+                "meta": " • ".join(x for x in ["Short" if "/shorts/" in yt[1] else "Video", *meta_parts] if x),
+                "thumb": thumb or yt[2],
+            })
             continue
 
-        if any(d in link.lower() for d in ("dailymotion.com/video", "vimeo.com/", "mojapp.in", "joshapp", "sharechat")):
+        if hit["from_video_tab"]:
             dom = urlparse(link).netloc.replace("www.", "")
             add_item({
                 "id": f"oth_{hash(link)}", "platform": "Other Platforms",
                 "category": cat, "category_label": lbl,
                 "title": title or f"Video on {dom}", "url": link,
-                "meta": dom, "thumb": "",
+                "meta": " • ".join(x for x in [dom, *meta_parts] if x), "thumb": thumb,
             })
 
-    # Verify X & Threads candidates so ONLY real videos appear
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futs = [pool.submit(verify_x_video_post, lnk, ttl, cat, lbl) for lnk, ttl, cat, lbl in list(x_candidates.values())[:8]]
-        futs += [pool.submit(verify_threads_video_post, lnk, ttl, cat, lbl) for lnk, ttl, cat, lbl in list(th_candidates.values())[:4]]
-        for fut in futs:
-            item = fut.result()
-            if item:
-                add_item(item)
+    # Verify X posts so ONLY actual video tweets appear
+    if x_candidates:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [
+                pool.submit(verify_x_video_post, lnk, ttl, cat, lbl, from_v, th)
+                for lnk, ttl, cat, lbl, from_v, th in list(x_candidates.values())[:10]
+            ]
+            for fut in futs:
+                item = fut.result()
+                if item:
+                    add_item(item)
 
-    mode_note = (
-        "Gemini Built-In Google Search Grounding + Direct YouTube/Reddit (0 extra keys)"
-        if grounded_ok
-        else "Direct YouTube/Reddit + Gentle Social Search (0 extra keys)"
+    status = (
+        "Live Google Search (Instagram, Facebook, Reddit, Threads & X) + Direct YouTube"
+        if serper_key
+        else "Direct YouTube Only (Add hidden SERPER_API_KEY in Streamlit Secrets to unlock live Instagram, Facebook, Reddit, Threads & X)"
     )
-    return list(results_by_id.values()), news_items, mode_note
+    return list(results_by_id.values()), news_items, status
 
 
 def build_agency_markdown(analysis: dict, social_videos: list, articles: list, news_items: list) -> str:
@@ -1232,27 +1120,28 @@ def render_video_card(item: dict):
             st.markdown(f"`{item['platform']}` • `{item['category']}: {item['category_label']}` — [Open Video]({item['url']})")
 
 
-# ---------- 5. ULTRA-SIMPLE AGENCY UI (ONLY 1 GEMINI KEY REQUIRED) ----------
+# ---------- 5. ULTRA-SIMPLE 1-KEY UI (SERPER STAYS HIDDEN IN SECRETS) ----------
 
 st.title("Bihar PR Agency Studio")
-st.caption("Paste ANY link (YouTube, X, Instagram, Facebook, Threads) OR paste a full script — get hooks, description, CM Samrat Choudhary PR playbook, Bihar benefits, all Wikipedia images & categorized social video links. Uses ONLY your free Gemini API key.")
+st.caption("Paste ANY link (YouTube, X, Instagram, Facebook, Threads) OR paste a full script — get hooks, description, CM Samrat Choudhary PR playbook, Bihar benefits, all Wikipedia images & live categorized videos across Instagram, Facebook, YouTube, Reddit, X & Threads.")
 
 try:
     secret_gemini = st.secrets.get("GEMINI_API_KEY", "")
+    hidden_serper_key = st.secrets.get("SERPER_API_KEY", "") or os.getenv("SERPER_API_KEY", "")
 except Exception:
     secret_gemini = ""
+    hidden_serper_key = os.getenv("SERPER_API_KEY", "")
 
 with st.sidebar:
-    st.header("1-Key Free Setup ($0)")
+    st.header("Simple 1-Key Setup")
     api_key = st.text_input(
-        "Your Gemini API Key (Only Key Needed)",
+        "Your Gemini API Key",
         value=secret_gemini or os.getenv("GEMINI_API_KEY", ""),
         type="password",
         help="Anyone on the team can paste their own free key from aistudio.google.com.",
     )
     model_id = st.selectbox("Gemini Model (Auto-Fallback On)", FALLBACK_MODELS)
     output_lang = st.selectbox("Output Language", ["Bilingual (English + Hindi)", "Hindi (Devanagari)", "English"])
-    st.success("Zero extra API keys needed. No Serper, no paid scrapers, no credit card.")
 
 raw_input = st.text_area(
     "Paste ANY Link (YouTube, X, Instagram, Facebook, Threads) OR Paste Your Script",
@@ -1295,10 +1184,10 @@ if st.button("Generate Complete Bihar PR Agency Kit", type="primary", use_contai
     exclude_url = cleaned_input if input_kind not in ("script", "upload", "empty") else ""
 
     t1 = time.perf_counter()
-    with st.spinner("Step 2/2: Extracting all Wikipedia images/media & finding related YouTube, Instagram, Facebook, Reddit & X videos..."):
+    with st.spinner("Step 2/2: Extracting all Wikipedia images & pulling live Instagram, Facebook, YouTube, Reddit, X & Threads videos..."):
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_wiki = pool.submit(gather_wikipedia_assets, analysis)
-            f_soc = pool.submit(gather_all_social_videos_zero_extra_keys, buckets_json, exclude_url, api_key.strip())
+            f_soc = pool.submit(gather_all_social_videos, buckets_json, exclude_url, hidden_serper_key.strip())
             articles, wiki_videos, wiki_audios = f_wiki.result()
             social_videos, news_items, search_note = f_soc.result()
     fetch_sec = round(time.perf_counter() - t1, 1)
@@ -1456,7 +1345,9 @@ if "agency_result" in st.session_state:
     with t_vids:
         st.caption(f"Engine: **{res.get('search_note', '')}**")
 
-        # Direct video from source post if available
+        if not hidden_serper_key:
+            st.warning("Admin setup: Add `SERPER_API_KEY` in Streamlit Secrets (Manage app -> Settings -> Secrets) to unlock live Instagram, Facebook, Reddit, Threads & X video links.")
+
         if source_data.get("video_urls"):
             with st.expander("Direct Video Extracted From Pasted Post", expanded=True):
                 for vu in source_data["video_urls"]:
@@ -1479,13 +1370,13 @@ if "agency_result" in st.session_state:
                 ["Platform -> Topic / Subject / Place / People", "Topic / Subject / Place / People -> Platform"],
             )
         with vc2:
-            sel_cats = st.multiselect("Filter Categories:", CATEGORIES_ORDER, default=CATEGORIES_ORDER, key="cat_filter_v5")
+            sel_cats = st.multiselect("Filter Categories:", CATEGORIES_ORDER, default=CATEGORIES_ORDER, key="cat_filter_v51")
 
         active_cats = sel_cats if sel_cats else CATEGORIES_ORDER
         filtered_social = [v for v in social_videos if v["category"] in active_cats]
 
         if not filtered_social:
-            st.info("No direct social video links returned on this pass — use the 1-click live platform links below.")
+            st.info("No videos matched the selected filter.")
         elif group_mode.startswith("Platform"):
             for plat in PLATFORMS_ORDER:
                 p_items = [v for v in filtered_social if v["platform"] == plat]
@@ -1525,19 +1416,6 @@ if "agency_result" in st.session_state:
                     st.markdown(f"**{a['title']}** — from [{a['article_title']}]({a['article_url']})")
                     st.audio(a["url"])
                     st.markdown(f"[Download Audio]({a['url']})")
-
-        # Zero-key instant live Reel/Video openers for brand-new last-hour posts
-        tq = (buckets.get("Topic", {}).get("queries") or [analysis.get("topic", "")])[0]
-        pq = (buckets.get("People", {}).get("queries") or [tq])[0]
-        with st.expander("Instant Live Platform Video Feeds (Backup for Brand-New Last-Hour Reels)"):
-            st.markdown(
-                f"- **Instagram Reels:** [Topic Reels (`{tq}`)](https://www.google.com/search?q=site:instagram.com/reel+{quote_plus(tq)}) | "
-                f"[People Reels (`{pq}`)](https://www.google.com/search?q=site:instagram.com/reel+{quote_plus(pq)})\n"
-                f"- **Facebook Videos/Reels:** [Topic FB Watch (`{tq}`)](https://www.facebook.com/watch/search/?q={quote_plus(tq)}) | "
-                f"[People FB Watch (`{pq}`)](https://www.facebook.com/watch/search/?q={quote_plus(pq)})\n"
-                f"- **Reddit Videos:** [Reddit Video Search (`{tq}`)](https://www.reddit.com/search/?q={quote_plus(tq)}&type=media)\n"
-                f"- **X Videos:** [X Live Videos (`{tq}`)](https://x.com/search?q={quote_plus(tq)}&f=video)"
-            )
 
     with t_links:
         st.markdown("### Matched Wikipedia Articles")
