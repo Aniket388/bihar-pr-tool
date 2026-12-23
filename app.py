@@ -2,7 +2,7 @@ import json
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 import streamlit as st
@@ -11,14 +11,43 @@ from google import genai
 from google.genai import types
 from youtube_transcript_api import YouTubeTranscriptApi
 
-st.set_page_config(page_title="Bihar PR Intelligence Engine", layout="wide")
+try:
+    import yt_dlp
+except Exception:
+    yt_dlp = None
+
+try:
+    from ddgs import DDGS
+except Exception:
+    DDGS = None
+
+st.set_page_config(page_title="Bihar PR & Video Visual Studio", layout="wide")
 
 HEADERS = {
-    "User-Agent": "BiharPRIntelligenceBot/1.0 (https://streamlit.app; contact@biharpr.local)"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
+}
+WIKI_HEADERS = {
+    "User-Agent": "BiharPRVisualStudio/2.0 (https://streamlit.app; contact@biharpr.local)"
 }
 
+BAD_IMAGE_WORDS = (
+    "logo", "icon", "avatar", "sprite", "badge", "pixel", "blank", "spacer",
+    "poster", "infographic", "chart", "diagram", "newspaper", "banner", "ad-",
+    "ads/", "watermark", "thumbnail-text", "subscribe", "button", "favicon",
+    "coat_of_arms", "flag_of", ".svg", "doubleclick", "gravatar",
+)
 
-# ---------- 1. PLATFORM EXTRACTORS ($0, NO PAID SCRAPERS) ----------
+
+def looks_like_clean_photo_url(url: str, title: str = "") -> bool:
+    if not url or not url.startswith("http"):
+        return False
+    check = f"{url} {title}".lower()
+    if any(bad in check for bad in BAD_IMAGE_WORDS):
+        return False
+    return True
+
+
+# ---------- 1. CLEAN MEDIA & LINK EXTRACTORS ----------
 
 def detect_platform(url: str) -> str:
     host = urlparse(url).netloc.lower()
@@ -31,6 +60,64 @@ def detect_platform(url: str) -> str:
     return "web"
 
 
+def extract_ytdlp_media(url: str) -> tuple[list[dict], list[str], dict]:
+    """Extracts direct high-res video links & high-res thumbnails without downloading files."""
+    video_links, image_urls, meta = [], [], {}
+    if not yt_dlp:
+        return video_links, image_urls, meta
+    try:
+        opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not info:
+                return video_links, image_urls, meta
+
+            meta = {
+                "title": info.get("title", ""),
+                "uploader": info.get("uploader", ""),
+                "description": (info.get("description") or "")[:3000],
+                "duration": info.get("duration", ""),
+                "view_count": info.get("view_count", "N/A"),
+            }
+
+            # Highest-resolution video streams
+            formats = info.get("formats") or []
+            ranked = []
+            for f in formats:
+                f_url = f.get("url")
+                vcodec = f.get("vcodec") or "none"
+                height = f.get("height") or 0
+                ext = f.get("ext") or ""
+                if f_url and vcodec != "none" and height >= 480 and ext in ("mp4", "webm"):
+                    has_audio = (f.get("acodec") or "none") != "none"
+                    ranked.append({
+                        "quality": f"{height}p {ext.upper()} ({'Video+Audio' if has_audio else 'Video Only'})",
+                        "height": height,
+                        "has_audio": has_audio,
+                        "url": f_url,
+                    })
+            ranked.sort(key=lambda x: (x["has_audio"], x["height"]), reverse=True)
+            seen_q = set()
+            for item in ranked:
+                if item["quality"] not in seen_q:
+                    seen_q.add(item["quality"])
+                    video_links.append(item)
+                if len(video_links) >= 4:
+                    break
+
+            # High-res thumbnails
+            thumbs = info.get("thumbnails") or []
+            thumbs_sorted = sorted(thumbs, key=lambda t: (t.get("width") or 0), reverse=True)
+            for t in thumbs_sorted[:3]:
+                if t.get("url"):
+                    image_urls.append(t["url"])
+            if info.get("thumbnail"):
+                image_urls.append(info["thumbnail"])
+    except Exception:
+        pass
+    return video_links, list(dict.fromkeys(image_urls)), meta
+
+
 def extract_x_post(url: str) -> dict:
     match = re.search(r"(?:x|twitter)\.com/([^/]+)/status/(\d+)", url)
     status_match = re.search(r"status/(\d+)", url)
@@ -39,18 +126,20 @@ def extract_x_post(url: str) -> dict:
     tweet_id = match.group(2) if match else status_match.group(1)
     user = match.group(1) if match else "i"
 
-    # Primary: FxTwitter free API
-    resp = requests.get(f"https://api.fxtwitter.com/{user}/status/{tweet_id}", headers=HEADERS, timeout=12)
+    video_links, images, page_links = [], [], []
+    resp = requests.get(f"https://api.fxtwitter.com/{user}/status/{tweet_id}", headers=WIKI_HEADERS, timeout=12)
     if resp.ok:
         payload = resp.json()
         tweet = payload.get("tweet") or payload.get("status") or {}
         if tweet:
-            images = []
             media = tweet.get("media") or {}
             for p in media.get("photos") or []:
                 if p.get("url"):
                     images.append(p["url"])
             for v in media.get("videos") or []:
+                if v.get("url"):
+                    w, h = v.get("width", ""), v.get("height", "")
+                    video_links.append({"quality": f"X HD Video ({w}x{h})", "url": v["url"]})
                 if v.get("thumbnail_url"):
                     images.append(v["thumbnail_url"])
 
@@ -61,42 +150,49 @@ def extract_x_post(url: str) -> dict:
                 for p in (q.get("media") or {}).get("photos") or []:
                     if p.get("url"):
                         images.append(p["url"])
+                for v in (q.get("media") or {}).get("videos") or []:
+                    if v.get("url"):
+                        video_links.append({"quality": "Quoted X Video", "url": v["url"]})
+
+            full_text = (tweet.get("text") or "") + quote_text
+            page_links = re.findall(r"https?://[^\s<>\"']+", full_text)
 
             return {
                 "platform": "X (Twitter)",
                 "author": f"{tweet.get('author', {}).get('name', '')} (@{tweet.get('author', {}).get('screen_name', '')})",
                 "created_at": tweet.get("created_at", ""),
-                "text": (tweet.get("text") or "") + quote_text,
+                "text": full_text,
                 "metrics": {
                     "likes": tweet.get("likes", 0),
                     "reposts": tweet.get("retweets", tweet.get("reposts", 0)),
                     "replies": tweet.get("replies", 0),
                     "views": tweet.get("views", "N/A"),
                 },
-                "image_urls": list(dict.fromkeys(images))[:6],
+                "image_urls": list(dict.fromkeys(images))[:8],
+                "video_links": video_links,
+                "extracted_links": list(dict.fromkeys(page_links))[:15],
             }
 
-    # Backup: vxTwitter free API
-    vx = requests.get(f"https://api.vxtwitter.com/{user}/status/{tweet_id}", headers=HEADERS, timeout=12)
+    vx = requests.get(f"https://api.vxtwitter.com/{user}/status/{tweet_id}", headers=WIKI_HEADERS, timeout=12)
     vx.raise_for_status()
     data = vx.json()
-    images = [
-        m.get("url") if m.get("type") == "image" else m.get("thumbnail_url")
-        for m in data.get("media_extended", [])
-        if m.get("url") or m.get("thumbnail_url")
-    ]
+    for m in data.get("media_extended", []):
+        if m.get("type") == "video" and m.get("url"):
+            video_links.append({"quality": "X Video", "url": m["url"]})
+            if m.get("thumbnail_url"):
+                images.append(m["thumbnail_url"])
+        elif m.get("url"):
+            images.append(m["url"])
+    full_text = data.get("text", "")
     return {
         "platform": "X (Twitter)",
         "author": f"{data.get('user_name', '')} (@{data.get('user_screen_name', '')})",
         "created_at": data.get("date", ""),
-        "text": data.get("text", ""),
-        "metrics": {
-            "likes": data.get("likes", 0),
-            "reposts": data.get("retweets", 0),
-            "replies": data.get("replies", 0),
-            "views": "N/A",
-        },
-        "image_urls": list(dict.fromkeys(images))[:6],
+        "text": full_text,
+        "metrics": {"likes": data.get("likes", 0), "reposts": data.get("retweets", 0), "replies": data.get("replies", 0)},
+        "image_urls": list(dict.fromkeys(images))[:8],
+        "video_links": video_links,
+        "extracted_links": list(dict.fromkeys(re.findall(r"https?://[^\s<>\"']+", full_text)))[:15],
     }
 
 
@@ -112,11 +208,17 @@ def extract_youtube(url: str) -> dict:
     if not video_id:
         raise ValueError("Could not find YouTube video ID in URL.")
 
-    oembed = requests.get(
-        f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json",
-        headers=HEADERS,
-        timeout=10,
-    ).json()
+    oembed = {}
+    try:
+        oembed = requests.get(
+            f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json",
+            headers=HEADERS,
+            timeout=10,
+        ).json()
+    except Exception:
+        pass
+
+    video_links, yt_thumbs, yt_meta = extract_ytdlp_media(url)
 
     transcript_text = ""
     try:
@@ -127,50 +229,114 @@ def extract_youtube(url: str) -> dict:
             for item in fetched
         )
     except Exception:
-        transcript_text = "[Auto-captions unavailable or blocked on this IP — analyzing title, thumbnail, and any extra notes provided.]"
+        transcript_text = "[Auto-captions unavailable on this IP — using title, description, and thumbnail.]"
 
-    thumb_hd = f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg"
-    thumb_fallback = oembed.get("thumbnail_url", f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg")
-    thumb = thumb_hd if requests.head(thumb_hd, timeout=5).status_code == 200 else thumb_fallback
+    thumb_candidates = [
+        f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg",
+        f"https://img.youtube.com/vi/{video_id}/sddefault.jpg",
+        *yt_thumbs,
+        oembed.get("thumbnail_url", ""),
+    ]
+    valid_thumbs = []
+    for t in dict.fromkeys([x for x in thumb_candidates if x]):
+        try:
+            if requests.head(t, timeout=4).status_code == 200:
+                valid_thumbs.append(t)
+        except Exception:
+            pass
+    if not valid_thumbs:
+        valid_thumbs = [f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"]
+
+    desc = yt_meta.get("description", "")
+    links_in_desc = re.findall(r"https?://[^\s<>\"']+", desc)
 
     return {
         "platform": "YouTube",
-        "author": oembed.get("author_name", "Unknown Channel"),
+        "author": yt_meta.get("uploader") or oembed.get("author_name", "Unknown Channel"),
         "created_at": "",
-        "text": f"Video Title: {oembed.get('title', '')}\n\nTranscript:\n{transcript_text[:18000]}",
-        "metrics": {"video_id": video_id},
-        "image_urls": [thumb],
+        "text": (
+            f"Video Title: {yt_meta.get('title') or oembed.get('title', '')}\n"
+            f"Description:\n{desc}\n\n"
+            f"Transcript:\n{transcript_text[:18000]}"
+        ),
+        "metrics": {"video_id": video_id, "views": yt_meta.get("view_count", "N/A")},
+        "image_urls": valid_thumbs[:4],
+        "video_links": video_links,
+        "extracted_links": list(dict.fromkeys([url, *links_in_desc]))[:15],
     }
 
 
-def extract_threads_or_web(url: str, platform_label: str) -> dict:
-    resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
+def extract_webpage_media(url: str, platform_label: str = "Web Link") -> dict:
+    """Extracts ONLY clean text summary, high-res video links, high-res images, and outbound links."""
+    video_links, yt_thumbs, yt_meta = extract_ytdlp_media(url)
+    images = list(yt_thumbs)
+    links = []
+    title, desc, body_text = yt_meta.get("title", ""), yt_meta.get("description", ""), ""
 
-    def meta(prop):
-        tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
-        return tag.get("content", "").strip() if tag else ""
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=12)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
 
-    title = meta("og:title") or (soup.title.string.strip() if soup.title and soup.title.string else "")
-    desc = meta("og:description") or meta("description")
-    og_img = meta("og:image")
-    images = [og_img] if og_img else []
+        def meta(prop):
+            tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
+            return tag.get("content", "").strip() if tag else ""
+
+        title = title or meta("og:title") or (soup.title.string.strip() if soup.title and soup.title.string else "")
+        desc = desc or meta("og:description") or meta("description")
+
+        for prop in ("og:video", "og:video:secure_url", "twitter:player:stream"):
+            v = meta(prop)
+            if v and v.startswith("http"):
+                video_links.append({"quality": "Page Video Stream", "url": v})
+
+        for vtag in soup.find_all(["video", "source"]):
+            src = vtag.get("src")
+            if src and any(ext in src.lower() for ext in (".mp4", ".webm", ".m3u8")):
+                video_links.append({"quality": "Direct HTML5 Video", "url": urljoin(url, src)})
+
+        for prop in ("og:image", "og:image:secure_url", "twitter:image"):
+            img = meta(prop)
+            if img:
+                full = urljoin(url, img)
+                if looks_like_clean_photo_url(full):
+                    images.append(full)
+
+        for img_tag in soup.find_all("img"):
+            src = img_tag.get("data-src") or img_tag.get("src") or ""
+            if not src:
+                continue
+            full = urljoin(url, src)
+            w = int(re.sub(r"\D", "", str(img_tag.get("width") or "0")) or 0)
+            if (w == 0 or w >= 400) and looks_like_clean_photo_url(full, img_tag.get("alt", "")):
+                images.append(full)
+
+        for a in soup.find_all("a", href=True):
+            href = urljoin(url, a["href"])
+            if href.startswith("http") and not any(x in href.lower() for x in ("javascript:", "mailto:", "#", "login", "signup", "privacy", "terms")):
+                links.append(href)
+
+        paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all("p") if len(p.get_text(strip=True)) > 40]
+        body_text = "\n".join(paragraphs[:20])[:6000]
+    except Exception:
+        pass
 
     return {
         "platform": platform_label,
-        "author": title,
+        "author": title or urlparse(url).netloc,
         "created_at": "",
-        "text": f"{title}\n\n{desc}".strip(),
+        "text": f"{title}\n\n{desc}\n\n{body_text}".strip(),
         "metrics": {},
-        "image_urls": images,
+        "image_urls": list(dict.fromkeys(images))[:10],
+        "video_links": video_links[:6],
+        "extracted_links": list(dict.fromkeys(links))[:20],
     }
 
 
 def download_image(url: str):
     try:
-        r = requests.get(url, headers=HEADERS, timeout=10)
-        if r.ok and r.headers.get("content-type", "").startswith("image/"):
+        r = requests.get(url, headers=HEADERS, timeout=8)
+        if r.ok and r.headers.get("content-type", "").startswith("image/") and len(r.content) > 8000:
             mime = r.headers["content-type"].split(";")[0]
             return r.content, mime, url
     except Exception:
@@ -178,42 +344,116 @@ def download_image(url: str):
     return None
 
 
-# ---------- 2. FREE HIGH-RES IMAGE SOURCING (WIKIMEDIA COMMONS) ----------
+# ---------- 2. MULTI-SOURCE HIGH-RES IMAGE & B-ROLL ENGINES ($0) ----------
 
-def fetch_wikimedia_images(queries: list[str], limit_per_query: int = 3) -> list[dict]:
-    results = []
-    seen = set()
+def fetch_wikipedia_and_wikimedia_photos(queries: list[str], limit_per_query: int = 3) -> list[dict]:
+    results, seen = [], set()
+
+    def search_wiki_lead(q: str):
+        found = []
+        try:
+            params = {
+                "action": "query", "generator": "search", "gsrsearch": q, "gsrlimit": 3,
+                "prop": "pageimages|info", "inprop": "url", "pithumbsize": 1400, "format": "json",
+            }
+            r = requests.get("https://en.wikipedia.org/w/api.php", params=params, headers=WIKI_HEADERS, timeout=8)
+            if r.ok:
+                for page in ((r.json().get("query") or {}).get("pages") or {}).values():
+                    thumb = page.get("thumbnail") or {}
+                    src = thumb.get("source", "")
+                    if src and (thumb.get("width") or 0) >= 600 and looks_like_clean_photo_url(src, page.get("title", "")):
+                        found.append({
+                            "title": page.get("title", q),
+                            "thumb_url": src,
+                            "full_url": src,
+                            "source": "Wikipedia",
+                            "source_page": page.get("fullurl", ""),
+                            "width": thumb.get("width", 0),
+                            "height": thumb.get("height", 0),
+                            "query": q,
+                        })
+        except Exception:
+            pass
+        return found
+
+    def search_commons(q: str):
+        found = []
+        try:
+            params = {
+                "action": "query", "generator": "search", "gsrnamespace": 6,
+                "gsrsearch": f"{q} filetype:bitmap", "gsrlimit": limit_per_query,
+                "prop": "imageinfo", "iiprop": "url|size|mime", "iiurlwidth": 1200, "format": "json",
+            }
+            r = requests.get("https://commons.wikimedia.org/w/api.php", params=params, headers=WIKI_HEADERS, timeout=8)
+            if r.ok:
+                for page in ((r.json().get("query") or {}).get("pages") or {}).values():
+                    info = (page.get("imageinfo") or [{}])[0]
+                    title = page.get("title", "").replace("File:", "")
+                    full = info.get("url", "")
+                    if (
+                        info.get("mime") in ("image/jpeg", "image/png", "image/webp")
+                        and (info.get("width") or 0) >= 700
+                        and looks_like_clean_photo_url(full, title)
+                    ):
+                        found.append({
+                            "title": title,
+                            "thumb_url": info.get("thumburl") or full,
+                            "full_url": full,
+                            "source": "Wikimedia Commons",
+                            "source_page": f"https://commons.wikimedia.org/wiki/File:{title.replace(' ', '_')}",
+                            "width": info.get("width", 0),
+                            "height": info.get("height", 0),
+                            "query": q,
+                        })
+        except Exception:
+            pass
+        return found
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = []
+        for q in queries[:4]:
+            futs.append(pool.submit(search_wiki_lead, q))
+            futs.append(pool.submit(search_commons, q))
+        for fut in futs:
+            for item in fut.result():
+                if item["full_url"] not in seen:
+                    seen.add(item["full_url"])
+                    results.append(item)
+    return results
+
+
+def fetch_openverse_photos(queries: list[str], limit_per_query: int = 3) -> list[dict]:
+    """Keyless Creative Commons photograph search (category=photograph keeps text graphics out)."""
+    results, seen = [], set()
 
     def search_one(q: str):
-        params = {
-            "action": "query",
-            "generator": "search",
-            "gsrnamespace": 6,
-            "gsrsearch": q,
-            "gsrlimit": limit_per_query,
-            "prop": "imageinfo",
-            "iiprop": "url|size|mime",
-            "iiurlwidth": 1200,
-            "format": "json",
-        }
-        r = requests.get("https://commons.wikimedia.org/w/api.php", params=params, headers=HEADERS, timeout=10)
-        if not r.ok:
-            return []
-        pages = (r.json().get("query") or {}).get("pages") or {}
         found = []
-        for page in pages.values():
-            info = (page.get("imageinfo") or [{}])[0]
-            mime = info.get("mime", "")
-            width = info.get("width", 0)
-            if mime in ("image/jpeg", "image/png", "image/webp") and width >= 600:
-                found.append({
-                    "title": page.get("title", "").replace("File:", ""),
-                    "thumb_url": info.get("thumburl") or info.get("url"),
-                    "full_url": info.get("url"),
-                    "width": width,
-                    "height": info.get("height", 0),
-                    "query": q,
-                })
+        try:
+            r = requests.get(
+                "https://api.openverse.org/v1/images/",
+                params={"q": q, "category": "photograph", "page_size": limit_per_query},
+                headers=WIKI_HEADERS,
+                timeout=8,
+            )
+            if r.ok:
+                for item in r.json().get("results") or []:
+                    full = item.get("url", "")
+                    thumb = item.get("thumbnail") or full
+                    title = item.get("title") or q
+                    w = item.get("width") or 0
+                    if full and (w == 0 or w >= 700) and looks_like_clean_photo_url(full, title):
+                        found.append({
+                            "title": title[:70],
+                            "thumb_url": thumb,
+                            "full_url": full,
+                            "source": f"Openverse ({item.get('license', 'CC').upper()})",
+                            "source_page": item.get("foreign_landing_url", full),
+                            "width": w,
+                            "height": item.get("height") or 0,
+                            "query": q,
+                        })
+        except Exception:
+            pass
         return found
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -225,54 +465,323 @@ def fetch_wikimedia_images(queries: list[str], limit_per_query: int = 3) -> list
     return results
 
 
-# ---------- 3. SINGLE-CALL MULTIMODAL OCR + BIHAR PR ANALYSIS ----------
+def fetch_related_websites_and_images(queries: list[str]) -> tuple[list[dict], list[dict]]:
+    """Finds related articles about the same topic/place/incident and scrapes their clean editorial photos."""
+    related_sites, related_images = [], []
+    seen_sites, seen_imgs = set(), set()
+    if not DDGS:
+        return related_sites, related_images
 
-def analyze_with_gemini(api_key: str, model_id: str, post: dict, image_blobs: list, extra_context: str, language: str) -> dict:
+    # 1. Discover related websites/articles
+    for q in queries[:3]:
+        try:
+            hits = DDGS().text(q, max_results=3) or []
+            for h in hits:
+                href = h.get("href", "")
+                if href and href not in seen_sites and not any(x in href for x in ("youtube.com", "x.com", "twitter.com", "facebook.com")):
+                    seen_sites.add(href)
+                    related_sites.append({"title": h.get("title", ""), "url": href, "snippet": h.get("body", ""), "query": q})
+        except Exception:
+            pass
+
+    # 2. Scrape clean high-res editorial images from those related websites
+    def scrape_site_images(site: dict):
+        found = []
+        try:
+            r = requests.get(site["url"], headers=HEADERS, timeout=7)
+            if not r.ok:
+                return []
+            soup = BeautifulSoup(r.text, "html.parser")
+            candidates = []
+            for prop in ("og:image", "twitter:image"):
+                tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
+                if tag and tag.get("content"):
+                    candidates.append(urljoin(site["url"], tag["content"].strip()))
+            for img in soup.find_all("img")[:12]:
+                src = img.get("data-src") or img.get("src") or ""
+                if src:
+                    full = urljoin(site["url"], src)
+                    w = int(re.sub(r"\D", "", str(img.get("width") or "0")) or 0)
+                    if (w == 0 or w >= 600) and looks_like_clean_photo_url(full, img.get("alt", "")):
+                        candidates.append(full)
+            for c in dict.fromkeys(candidates):
+                if looks_like_clean_photo_url(c, site["title"]):
+                    found.append({
+                        "title": site["title"][:70],
+                        "thumb_url": c,
+                        "full_url": c,
+                        "source": urlparse(site["url"]).netloc.replace("www.", ""),
+                        "source_page": site["url"],
+                        "width": 0,
+                        "height": 0,
+                        "query": site["query"],
+                    })
+                    if len(found) >= 2:
+                        break
+        except Exception:
+            pass
+        return found
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        for batch in pool.map(scrape_site_images, related_sites[:6]):
+            for item in batch:
+                if item["full_url"] not in seen_imgs:
+                    seen_imgs.add(item["full_url"])
+                    related_images.append(item)
+
+    # 3. Also run Large Photo web search for exact topic/place/incident visuals
+    for q in queries[:3]:
+        try:
+            imgs = DDGS().images(q, type_image="photo", size="Large", max_results=4) or []
+            for im in imgs:
+                full = im.get("image", "")
+                if full and full not in seen_imgs and looks_like_clean_photo_url(full, im.get("title", "")):
+                    seen_imgs.add(full)
+                    related_images.append({
+                        "title": (im.get("title") or q)[:70],
+                        "thumb_url": im.get("thumbnail") or full,
+                        "full_url": full,
+                        "source": f"Web ({im.get('source', 'Photo')})",
+                        "source_page": im.get("url", full),
+                        "width": im.get("width", 0),
+                        "height": im.get("height", 0),
+                        "query": q,
+                    })
+        except Exception:
+            pass
+
+    return related_sites[:8], related_images[:18]
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_broll_videos(queries: list[str], pixabay_key: str) -> list[dict]:
+    """Fetches free HD B-roll clips from Pixabay (if free key added) + Wikimedia Commons + Web video links."""
+    clips, seen = [], set()
+
+    # 1. Pixabay Free Video API (cached 24h per Pixabay guidelines)
+    if pixabay_key:
+        for q in queries[:4]:
+            try:
+                r = requests.get(
+                    "https://pixabay.com/api/videos/",
+                    params={"key": pixabay_key, "q": q, "per_page": 3, "safesearch": "true"},
+                    timeout=8,
+                )
+                if r.ok:
+                    for hit in r.json().get("hits") or []:
+                        vids = hit.get("videos") or {}
+                        best = vids.get("large") or vids.get("medium") or vids.get("small") or {}
+                        v_url = best.get("url")
+                        if v_url and v_url not in seen:
+                            seen.add(v_url)
+                            clips.append({
+                                "title": f"Pixabay B-Roll: {hit.get('tags', q)}",
+                                "video_url": v_url,
+                                "page_url": hit.get("pageURL", v_url),
+                                "duration": f"{hit.get('duration', '?')}s",
+                                "resolution": f"{best.get('width', '')}x{best.get('height', '')}",
+                                "source": "Pixabay (Royalty-Free)",
+                                "playable": True,
+                            })
+            except Exception:
+                pass
+
+    # 2. Wikimedia Commons Free Videos (No API key needed)
+    for q in queries[:3]:
+        try:
+            params = {
+                "action": "query", "generator": "search", "gsrnamespace": 6,
+                "gsrsearch": f"{q} filetype:video", "gsrlimit": 2,
+                "prop": "imageinfo", "iiprop": "url|size|mime", "format": "json",
+            }
+            r = requests.get("https://commons.wikimedia.org/w/api.php", params=params, headers=WIKI_HEADERS, timeout=8)
+            if r.ok:
+                for page in ((r.json().get("query") or {}).get("pages") or {}).values():
+                    info = (page.get("imageinfo") or [{}])[0]
+                    v_url = info.get("url", "")
+                    if v_url and v_url not in seen and any(v_url.lower().endswith(ext) for ext in (".webm", ".mp4", ".ogv")):
+                        seen.add(v_url)
+                        clips.append({
+                            "title": page.get("title", "").replace("File:", ""),
+                            "video_url": v_url,
+                            "page_url": v_url,
+                            "duration": "Wikimedia Clip",
+                            "resolution": f"{info.get('width', '')}x{info.get('height', '')}",
+                            "source": "Wikimedia Commons",
+                            "playable": True,
+                        })
+        except Exception:
+            pass
+
+    # 3. Web B-Roll Discovery Links via DDGS (fallback reference clips)
+    if DDGS and len(clips) < 4:
+        for q in queries[:2]:
+            try:
+                vids = DDGS().videos(f"{q} footage b-roll no copyright", max_results=3) or []
+                for v in vids:
+                    link = v.get("content", "")
+                    if link and link not in seen:
+                        seen.add(link)
+                        clips.append({
+                            "title": v.get("title", q),
+                            "video_url": link,
+                            "page_url": link,
+                            "duration": v.get("duration", ""),
+                            "resolution": v.get("publisher", "Web Video"),
+                            "source": "Web B-Roll Reference",
+                            "playable": False,
+                        })
+            except Exception:
+                pass
+
+    return clips[:12]
+
+
+# ---------- 3. AI NO-TEXT IMAGE VERIFICATION FILTER ----------
+
+def filter_images_no_text(api_key: str, images: list[dict], max_check: int = 10) -> list[dict]:
+    """One fast batched Gemini Vision call to drop any image with readable text, headlines, or watermarks."""
+    if not images:
+        return []
+    subset = images[:max_check]
+    downloaded = []
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [(idx, pool.submit(download_image, img["thumb_url"])) for idx, img in enumerate(subset)]
+        for idx, fut in futs:
+            blob = fut.result()
+            if blob:
+                downloaded.append((idx, blob[0], blob[1]))
+
+    if not downloaded:
+        return images
+
+    try:
+        client = genai.Client(api_key=api_key)
+        parts = [
+            "You are a strict video-editor asset filter. Inspect each numbered image below.\n"
+            "Return ONLY JSON: {\"clean_indices\": [list of integer indices]}.\n"
+            "KEEP an image ONLY if it is a clean photograph/visual with ZERO prominent overlaid text, ZERO YouTube thumbnail titles, "
+            "ZERO news tickers/lower-thirds, ZERO posters/infographics/screenshots, and ZERO giant stock watermarks.\n"
+            "Small natural background signs in a real street photo are okay; overlaid graphics or readable banners are NOT okay."
+        ]
+        for idx, img_bytes, mime in downloaded:
+            parts.append(f"Image Index {idx}:")
+            parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
+
+        resp = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=parts,
+            config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.0),
+        )
+        raw = re.sub(r"^```json\s*|\s*```$", "", resp.text.strip())
+        keep = set(json.loads(raw).get("clean_indices", []))
+        filtered = [subset[i] for i in range(len(subset)) if i in keep]
+        return filtered if filtered else subset[:4]
+    except Exception:
+        return images
+
+
+# ---------- 4. GEMINI MULTIMODAL ANALYSIS (LINK MODE + SCRIPT MODE) ----------
+
+def analyze_with_gemini(
+    api_key: str,
+    model_id: str,
+    mode: str,
+    post: dict,
+    image_blobs: list,
+    script_or_notes: str,
+    language: str,
+) -> dict:
     client = genai.Client(api_key=api_key)
 
-    system_prompt = f"""
-You are a Senior Political & Governance PR Strategist based in Patna, Bihar, specializing in Bihar Government communications and CM Samrat Choudhary.
-Analyze the provided social media post, its engagement metrics, and EVERY attached image (perform complete Hindi/Devanagari and English OCR on banners, infographics, circulars, and news lower-thirds).
+    viral_schema_block = """
+  "viral_no_text_image_ideas": [
+    {
+      "style_type": "e.g. Pattern-Interrupt Close-Up / Editorial Documentary / Scale Contrast / Symbolic Visual Metaphor / Cinematic Aerial / Emotional Human Moment",
+      "scene_or_usage": "Where in the video/reel to use this visual",
+      "why_it_goes_viral": "Why this visual hooks Bihar/Indian viewers immediately",
+      "clean_search_query": "3-5 English words to search for a real text-free photograph or B-roll",
+      "ai_image_prompt_no_text": "Detailed photo-realistic or editorial prompt to generate this image — MUST end with: 'strictly zero text, no words, no letters, no numbers, no logos, no news banners, no watermarks, pure clean visual storytelling'"
+    }
+  ],
+  "wikipedia_image_queries": ["3 to 4 clean English Wikipedia/Wikimedia search terms for exact people, places, landmarks, or institutions"],
+  "related_web_search_queries": ["3 to 4 specific search terms to find OTHER websites/news articles covering the same topic, place, or incident to pull editing visuals"],
+  "broll_video_queries": ["3 to 4 broad visual English phrases for stock B-roll footage, e.g. 'indian highway construction', 'rural agriculture india', 'government building exterior', 'crowd cheering'"]
+"""
 
-Output language preference: {language}
+    if mode == "script":
+        system_prompt = f"""
+You are a Senior Political Video Producer & Bihar PR Strategist (specializing in Bihar Government, CM Samrat Choudhary, and viral Hindi/Hinglish documentary reels).
+Analyze the user's VIDEO SCRIPT completely. Extract every important fact, entity, location, incident, and emotional beat, and design a complete clean visual & B-roll plan.
+
+CRITICAL RULE: Every suggested viral image concept and search query must target CLEAN VISUALS WITH ZERO TEXT on the image.
+Output language preference (for summaries/PR strategy; keep search queries & AI prompts in English): {language}
+
+Return ONLY valid JSON with this exact schema:
+{{
+  "headline": "Sharp 1-line title for this video project",
+  "core_context_summary": "Complete breakdown of what this script is about, the underlying incident/issue, and why it matters to a Bihar audience",
+  "important_entities_and_facts": {{
+    "people": ["Key leaders/officials/groups mentioned"],
+    "places": ["Exact Bihar districts, cities, monuments, or institutions"],
+    "incidents_and_schemes": ["Schemes, events, claims, or numbers mentioned"],
+    "bihar_pr_and_public_impact": "How this narrative impacts the Bihar Government and the people of Bihar"
+  }},
+  "scene_by_scene_visuals": [
+    {{
+      "scene_number": 1,
+      "script_segment": "Short quote or beat from the script",
+      "key_context": "What the viewer must feel or understand here",
+      "visual_direction_no_text": "Exact clean shot/image to place on screen (NO text overlays inside the image)",
+      "broll_or_photo_query": "Short English search term to source this exact visual"
+    }}
+  ],
+{viral_schema_block}
+}}
+"""
+        user_payload = f"VIDEO SCRIPT TO ANALYZE:\n\n{script_or_notes}"
+    else:
+        system_prompt = f"""
+You are a Senior Political & Governance PR Strategist and Video Editor based in Patna, Bihar, specializing in Bihar Government communications and CM Samrat Choudhary.
+Analyze the provided post/video link, its engagement metrics, and EVERY attached image (perform complete Hindi/Devanagari and English OCR on any infographics, banners, circulars, or thumbnails).
+
+CRITICAL RULE: Every viral visual suggestion and image sourcing query must target CLEAN, HIGH-RESOLUTION VISUALS WITH ZERO TEXT on the image.
+Output language preference (for analysis/PR kit; keep search queries & AI prompts in English): {language}
 
 Return ONLY valid JSON with this exact schema:
 {{
   "headline": "Sharp 1-line PR headline",
-  "ocr_and_visual_findings": ["Exact Hindi/English text read from images + visual cues (stage, crowd, logos, officials)"],
+  "ocr_and_visual_findings": ["Exact Hindi/English text read from source images + visual cues"],
   "raw_data": {{
     "what_happened": "Factual breakdown with exact dates, numbers, departments, and announcements",
-    "key_entities": ["Leaders, departments, districts, scheme names"],
-    "activity_and_sentiment": "Analysis of post traction, framing, and public reaction signals"
+    "key_entities": ["Leaders, departments, districts, places, scheme names"],
+    "activity_and_sentiment": "Analysis of traction, framing, and public reaction"
   }},
-  "why_it_happened": "Political, administrative, or economic trigger behind this move",
-  "the_need": "The specific gap or problem in Bihar that makes this necessary right now",
-  "benefits_bihar_govt": ["Concrete governance, policy, and political benefits for CM Samrat Choudhary and the Bihar Government"],
-  "benefits_people_of_bihar": ["Concrete district-level, demographic, economic, or welfare benefits for citizens of Bihar"],
+  "why_it_happened": "Political, administrative, or economic trigger",
+  "the_need": "Specific gap or problem in Bihar addressed here",
+  "benefits_bihar_govt": ["Concrete benefits for CM Samrat Choudhary and the Bihar Government"],
+  "benefits_people_of_bihar": ["Concrete district-level, demographic, or welfare benefits for Bihar citizens"],
   "pr_war_room_kit": {{
     "core_narrative_angle": "Winning message positioning for Bihar audiences",
-    "press_release_hooks_hindi": ["2 punchy Hindi headlines/leads for Bihar print & digital media"],
+    "press_release_hooks_hindi": ["2 punchy Hindi headlines/leads"],
     "press_release_hooks_english": ["2 punchy English headlines/leads"],
-    "social_media_posts": ["3 ready-to-post X/Threads drafts in Hinglish/Hindi for Bihar PR amplification"],
+    "social_media_posts": ["3 ready-to-post X/Threads drafts in Hinglish/Hindi"],
     "anticipated_critiques_and_counters": [
-      {{"critique": "Likely opposition or public critique", "counter": "Fact-based PR response"}}
+      {{"critique": "Likely critique", "counter": "Fact-based PR counter"}}
     ],
-    "target_media_and_districts": ["Priority Bihar districts, demographics, and media beats to pitch"]
+    "target_media_and_districts": ["Priority Bihar districts and media beats"]
   }},
-  "wikimedia_image_queries": ["2 to 4 short English search terms for high-res Wikimedia Commons photos, e.g. 'Samrat Choudhary', 'Patna Bihar', 'Bihar Vidhan Sabha', or the relevant infrastructure/sector"]
+{viral_schema_block}
 }}
-
-Never invent budget numbers or eligibility rules not present in the post or images; mark unverified specifics as "Needs official IPRD verification".
+Never invent budget numbers not in the source; mark unverified specifics as "Needs official IPRD verification".
 """
-
-    user_payload = (
-        f"Platform: {post['platform']}\n"
-        f"Author: {post['author']}\n"
-        f"Timestamp: {post['created_at']}\n"
-        f"Engagement Metrics: {json.dumps(post['metrics'])}\n\n"
-        f"Post Content / Transcript:\n{post['text']}\n\n"
-        f"Additional PR Context / Pasted Thread Replies:\n{extra_context or 'None'}"
-    )
+        user_payload = (
+            f"Platform: {post['platform']}\nAuthor: {post['author']}\nTimestamp: {post['created_at']}\n"
+            f"Engagement Metrics: {json.dumps(post['metrics'])}\n\n"
+            f"Extracted Content / Transcript:\n{post['text']}\n\n"
+            f"Extra Notes:\n{script_or_notes or 'None'}"
+        )
 
     contents = [user_payload]
     for img_bytes, mime_type, _ in image_blobs:
@@ -288,191 +797,276 @@ Never invent budget numbers or eligibility rules not present in the post or imag
         ),
     )
 
-    raw_text = response.text.strip()
-    raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text)
+    raw_text = re.sub(r"^```json\s*|\s*```$", "", response.text.strip())
     return json.loads(raw_text)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def run_full_pipeline(url: str, extra_context: str, uploaded_files_bytes: tuple, model_id: str, language: str, api_key: str):
-    platform = detect_platform(url) if url else "manual"
-    if platform == "x":
-        post = extract_x_post(url)
-    elif platform == "youtube":
-        post = extract_youtube(url)
-    elif platform == "threads":
-        post = extract_threads_or_web(url, "Meta Threads")
-    elif platform == "web":
-        post = extract_threads_or_web(url, "Web Link")
-    else:
-        post = {"platform": "Manual Input", "author": "PR Desk", "created_at": "", "text": "", "metrics": {}, "image_urls": []}
+def run_pipeline(
+    mode: str,
+    url: str,
+    script_or_notes: str,
+    uploaded_tuple: tuple,
+    model_id: str,
+    language: str,
+    strict_no_text: bool,
+    api_key: str,
+    pixabay_key: str,
+):
+    post = {
+        "platform": "Video Script", "author": "Script Desk", "created_at": "",
+        "text": script_or_notes, "metrics": {}, "image_urls": [], "video_links": [], "extracted_links": [],
+    }
+    if mode == "link" and url:
+        platform = detect_platform(url)
+        if platform == "x":
+            post = extract_x_post(url)
+        elif platform == "youtube":
+            post = extract_youtube(url)
+        elif platform == "threads":
+            post = extract_webpage_media(url, "Meta Threads")
+        else:
+            post = extract_webpage_media(url, "Web / Video Link")
 
     image_blobs = []
-    if post["image_urls"]:
+    if mode == "link" and post["image_urls"]:
         with ThreadPoolExecutor(max_workers=6) as pool:
-            for blob in pool.map(download_image, post["image_urls"]):
+            for blob in pool.map(download_image, post["image_urls"][:5]):
                 if blob:
                     image_blobs.append(blob)
-
-    for file_bytes, mime_type, name in uploaded_files_bytes:
+    for file_bytes, mime_type, name in uploaded_tuple:
         image_blobs.append((file_bytes, mime_type, name))
 
-    analysis = analyze_with_gemini(api_key, model_id, post, image_blobs, extra_context, language)
+    analysis = analyze_with_gemini(api_key, model_id, mode, post, image_blobs, script_or_notes, language)
 
-    queries = analysis.get("wikimedia_image_queries") or ["Samrat Choudhary", "Patna Bihar"]
-    wiki_images = fetch_wikimedia_images(queries)
+    wiki_queries = analysis.get("wikipedia_image_queries") or ["Samrat Choudhary", "Patna Bihar"]
+    related_queries = analysis.get("related_web_search_queries") or wiki_queries
+    broll_queries = analysis.get("broll_video_queries") or ["India infrastructure", "Patna city"]
 
-    return post, analysis, wiki_images
+    # Fetch Wikipedia/Wikimedia, Openverse, Related Websites, and B-Roll in parallel
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_wiki = pool.submit(fetch_wikipedia_and_wikimedia_photos, wiki_queries)
+        f_open = pool.submit(fetch_openverse_photos, broll_queries + wiki_queries[:2])
+        f_rel = pool.submit(fetch_related_websites_and_images, related_queries)
+        f_broll = pool.submit(fetch_broll_videos, broll_queries, pixabay_key)
 
+        wiki_images = f_wiki.result()
+        openverse_images = f_open.result()
+        related_sites, related_images = f_rel.result()
+        broll_clips = f_broll.result()
 
-def build_markdown_report(url: str, post: dict, a: dict) -> str:
-    pr = a.get("pr_war_room_kit", {})
-    raw = a.get("raw_data", {})
-    lines = [
-        f"# {a.get('headline', 'Bihar PR Brief')}",
-        f"**Source:** {url or 'Manual Upload'} | **Platform:** {post.get('platform')} | **Author:** {post.get('author')}",
-        "",
-        "## 1. Raw Data & What Happened",
-        raw.get("what_happened", ""),
-        f"\n**Activity & Sentiment:** {raw.get('activity_and_sentiment', '')}",
-        "",
-        "## 2. OCR & Image Analysis",
-        *[f"- {x}" for x in a.get("ocr_and_visual_findings", [])],
-        "",
-        "## 3. Why It Happened & The Need",
-        f"**Why:** {a.get('why_it_happened', '')}",
-        f"\n**The Need:** {a.get('the_need', '')}",
-        "",
-        "## 4. Benefits for Bihar Government",
-        *[f"- {x}" for x in a.get("benefits_bihar_govt", [])],
-        "",
-        "## 5. Benefits for the People of Bihar",
-        *[f"- {x}" for x in a.get("benefits_people_of_bihar", [])],
-        "",
-        "## 6. PR War Room Kit",
-        f"**Core Narrative:** {pr.get('core_narrative_angle', '')}",
-        "\n### Hindi Press Hooks",
-        *[f"- {x}" for x in pr.get("press_release_hooks_hindi", [])],
-        "\n### English Press Hooks",
-        *[f"- {x}" for x in pr.get("press_release_hooks_english", [])],
-        "\n### Ready-to-Post X / Threads Drafts",
-        *[f"- {x}" for x in pr.get("social_media_posts", [])],
-    ]
-    return "\n".join(lines)
+    if strict_no_text:
+        related_images = filter_images_no_text(api_key, related_images, max_check=10)
+        wiki_images = filter_images_no_text(api_key, wiki_images, max_check=8)
+
+    return post, analysis, wiki_images, openverse_images, related_sites, related_images, broll_clips
 
 
-# ---------- 4. STREAMLIT UI ----------
+def render_image_grid(images: list[dict], empty_msg: str):
+    if not images:
+        st.info(empty_msg)
+        return
+    cols = st.columns(3)
+    for i, img in enumerate(images):
+        with cols[i % 3]:
+            st.image(img["thumb_url"], use_container_width=True)
+            dims = f" ({img['width']}x{img['height']})" if img.get("width") else ""
+            st.caption(f"{img['title']}{dims} — **{img['source']}**")
+            st.markdown(f"[Download High-Res]({img['full_url']}) | [Source Page]({img['source_page']})")
 
-st.title("Bihar PR Intelligence Desk")
-st.caption("Paste an X, Threads, or YouTube link — extracts text, Hindi/English image OCR, Bihar governance impact, PR kit & high-res visuals.")
+
+# ---------- 5. STREAMLIT UI ----------
+
+st.title("Bihar PR & Video Visual Studio")
+st.caption("Analyze X / Threads / YouTube links OR full video scripts -> extract clean HD media, related web photos, B-roll & zero-text viral visual ideas.")
 
 try:
-    secret_key = st.secrets.get("GEMINI_API_KEY", "")
+    secret_gemini = st.secrets.get("GEMINI_API_KEY", "")
+    secret_pixabay = st.secrets.get("PIXABAY_API_KEY", "")
 except Exception:
-    secret_key = ""
+    secret_gemini, secret_pixabay = "", ""
 
 with st.sidebar:
     st.header("Settings ($0 Free Tier)")
-    api_key = st.text_input("Google AI Studio API Key", value=secret_key or os.getenv("GEMINI_API_KEY", ""), type="password")
-    model_id = st.selectbox(
-        "Gemini Free Model",
-        ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash"],
-        help="3.5 Flash-Lite is fastest for daily volume; 4 Hydrogen and 3.8 Flash give deeper strategy.",
+    api_key = st.text_input("Google AI Studio API Key", value=secret_gemini or os.getenv("GEMINI_API_KEY", ""), type="password")
+    pixabay_key = st.text_input(
+        "Optional: Free Pixabay API Key (for HD MP4 B-Roll)",
+        value=secret_pixabay or os.getenv("PIXABAY_API_KEY", ""),
+        type="password",
+        help="Get a free key at pixabay.com/api/docs/ to unlock playable HD stock B-roll videos.",
     )
+    model_id = st.selectbox("Gemini Free Model", ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash"])
     language = st.selectbox("Output Language", ["Bilingual (English + Hindi)", "Hindi (Devanagari)", "English"])
-    st.info("Tip: Same URL is cached for 1 hour so repeat checks use 0 API quota.")
+    strict_no_text = st.checkbox(
+        "Strict AI No-Text Image Filter",
+        value=True,
+        help="Uses 1 fast Gemini Vision call to hide web/news thumbnails that contain overlaid text, banners, or watermarks.",
+    )
 
-url = st.text_input("Paste X, Threads, or YouTube URL", placeholder="https://x.com/samrat4bjp/status/...")
+mode_label = st.radio(
+    "Choose what you want to analyze:",
+    ["Paste Post / Video Link (X, Threads, YouTube, Web)", "Paste Video Script (Context + Scene Visuals + B-Roll)"],
+    horizontal=True,
+)
+mode = "link" if mode_label.startswith("Paste Post") else "script"
 
-with st.expander("Optional: Add thread replies, notes, or upload screenshots (if a post is behind login)"):
-    extra_context = st.text_area("Extra text / pasted thread replies", height=90)
-    uploads = st.file_uploader("Upload post screenshots or Bihar press circulars", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True)
+url, script_or_notes, uploads = "", "", None
+if mode == "link":
+    url = st.text_input("Paste X, Threads, YouTube, or News/Video Link", placeholder="https://www.youtube.com/watch?v=... or https://x.com/...")
+    with st.expander("Optional: Add extra notes or upload screenshots"):
+        script_or_notes = st.text_area("Extra context / thread replies", height=80)
+        uploads = st.file_uploader("Upload post screenshots or press circulars", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True)
+else:
+    script_or_notes = st.text_area(
+        "Paste Your Full Video Script (Hindi, Hinglish, or English)",
+        height=200,
+        placeholder="Paste your reel or YouTube video script here. The tool will analyze every beat, find clean Wikipedia & web photos, B-roll clips, and zero-text viral image ideas...",
+    )
 
-if st.button("Analyze Post", type="primary", use_container_width=True):
+if st.button("Analyze & Fetch Clean Visuals", type="primary", use_container_width=True):
     if not api_key:
-        st.error("Add your free Google AI Studio API key in the sidebar (or in Streamlit Secrets).")
-    elif not url and not extra_context and not uploads:
-        st.warning("Paste a URL, text, or upload at least one image.")
+        st.error("Add your free Google AI Studio API key in the sidebar or Streamlit Secrets.")
+    elif mode == "link" and not url and not script_or_notes and not uploads:
+        st.warning("Paste a link (or upload a screenshot) first.")
+    elif mode == "script" and not script_or_notes.strip():
+        st.warning("Paste your video script first.")
     else:
         uploaded_tuple = tuple((f.getvalue(), f.type, f.name) for f in (uploads or []))
-        with st.spinner("Extracting post, running Hindi/English OCR, generating Bihar PR brief & sourcing high-res photos..."):
+        with st.spinner("Analyzing context, extracting clean media, scanning related websites, and filtering text-free visuals..."):
             try:
-                post, analysis, wiki_images = run_full_pipeline(
-                    url.strip(), extra_context.strip(), uploaded_tuple, model_id, language, api_key
+                post, analysis, wiki_imgs, openverse_imgs, related_sites, related_imgs, broll_clips = run_pipeline(
+                    mode, url.strip(), script_or_notes.strip(), uploaded_tuple, model_id, language, strict_no_text, api_key, pixabay_key.strip()
                 )
             except Exception as e:
                 st.error(f"Pipeline error: {e}")
                 st.stop()
 
-        st.subheader(analysis.get("headline", "PR Dossier"))
-        md_report = build_markdown_report(url, post, analysis)
-        st.download_button("Download Full Brief (.md)", md_report, file_name="bihar_pr_brief.md", mime="text/markdown")
+        st.subheader(analysis.get("headline", "Analysis Ready"))
 
-        tab1, tab2, tab3, tab4 = st.tabs(["Raw Data & Impact", "PR War Room Kit", "OCR & Source Post", "High-Res Images"])
+        if mode == "script":
+            t_main, t_viral, t_wiki, t_rel, t_broll = st.tabs([
+                "Script Context & Scenes",
+                "Viral Images (Zero Text)",
+                "Wikipedia & Openverse Photos",
+                "Related Web Photos",
+                "B-Roll Videos",
+            ])
 
-        with tab1:
-            raw = analysis.get("raw_data", {})
-            st.markdown(f"**What Happened:** {raw.get('what_happened', '')}")
-            st.markdown(f"**Why It Happened:** {analysis.get('why_it_happened', '')}")
-            st.markdown(f"**The Need:** {analysis.get('the_need', '')}")
-            st.markdown(f"**Activity & Sentiment:** {raw.get('activity_and_sentiment', '')}")
+            with t_main:
+                st.markdown(f"**Core Context:** {analysis.get('core_context_summary', '')}")
+                ent = analysis.get("important_entities_and_facts", {})
+                c1, c2, c3 = st.columns(3)
+                c1.markdown("**People:**\n" + "\n".join(f"- {x}" for x in ent.get("people", [])))
+                c2.markdown("**Places:**\n" + "\n".join(f"- {x}" for x in ent.get("places", [])))
+                c3.markdown("**Incidents / Schemes:**\n" + "\n".join(f"- {x}" for x in ent.get("incidents_and_schemes", [])))
+                if ent.get("bihar_pr_and_public_impact"):
+                    st.info(f"**Bihar PR & Public Impact:** {ent['bihar_pr_and_public_impact']}")
 
-            c1, c2 = st.columns(2)
-            with c1:
-                st.markdown("#### Benefits for Bihar Government")
-                for b in analysis.get("benefits_bihar_govt", []):
-                    st.markdown(f"- {b}")
-            with c2:
-                st.markdown("#### Benefits for People of Bihar")
-                for b in analysis.get("benefits_people_of_bihar", []):
-                    st.markdown(f"- {b}")
+                st.markdown("### Scene-by-Scene Visual & B-Roll Plan (Zero Text)")
+                for sc in analysis.get("scene_by_scene_visuals", []):
+                    with st.container(border=True):
+                        st.markdown(f"**Scene {sc.get('scene_number', '')}:** _{sc.get('script_segment', '')}_")
+                        st.markdown(f"- **Context:** {sc.get('key_context', '')}")
+                        st.markdown(f"- **Clean Visual Shot:** {sc.get('visual_direction_no_text', '')}")
+                        st.code(sc.get("broll_or_photo_query", ""), language=None)
+        else:
+            t_main, t_media, t_viral, t_wiki, t_rel, t_broll = st.tabs([
+                "PR Brief & Impact",
+                "Extracted Source Media",
+                "Viral Images (Zero Text)",
+                "Wikipedia & Openverse Photos",
+                "Related Websites & Photos",
+                "B-Roll Videos",
+            ])
 
-        with tab2:
-            pr = analysis.get("pr_war_room_kit", {})
-            st.success(f"**Core Narrative Angle:** {pr.get('core_narrative_angle', '')}")
-            col_hi, col_en = st.columns(2)
-            with col_hi:
-                st.markdown("#### Hindi Press Hooks")
-                for h in pr.get("press_release_hooks_hindi", []):
-                    st.markdown(f"- {h}")
-            with col_en:
-                st.markdown("#### English Press Hooks")
-                for h in pr.get("press_release_hooks_english", []):
-                    st.markdown(f"- {h}")
+            with t_main:
+                raw = analysis.get("raw_data", {})
+                st.markdown(f"**What Happened:** {raw.get('what_happened', '')}")
+                st.markdown(f"**Why It Happened:** {analysis.get('why_it_happened', '')}")
+                st.markdown(f"**The Need:** {analysis.get('the_need', '')}")
+                st.markdown(f"**Activity & Sentiment:** {raw.get('activity_and_sentiment', '')}")
+                c1, c2 = st.columns(2)
+                c1.markdown("#### Benefits for Bihar Govt\n" + "\n".join(f"- {x}" for x in analysis.get("benefits_bihar_govt", [])))
+                c2.markdown("#### Benefits for People of Bihar\n" + "\n".join(f"- {x}" for x in analysis.get("benefits_people_of_bihar", [])))
 
-            st.markdown("#### Ready-to-Post X / Threads Drafts")
-            for idx, draft in enumerate(pr.get("social_media_posts", []), 1):
-                st.code(draft, language=None)
+                pr = analysis.get("pr_war_room_kit", {})
+                st.success(f"**Core Narrative:** {pr.get('core_narrative_angle', '')}")
+                h1, h2 = st.columns(2)
+                h1.markdown("#### Hindi Press Hooks\n" + "\n".join(f"- {x}" for x in pr.get("press_release_hooks_hindi", [])))
+                h2.markdown("#### English Press Hooks\n" + "\n".join(f"- {x}" for x in pr.get("press_release_hooks_english", [])))
+                for d in pr.get("social_media_posts", []):
+                    st.code(d, language=None)
+                if analysis.get("ocr_and_visual_findings"):
+                    with st.expander("OCR & Image Findings from Source Post"):
+                        for item in analysis["ocr_and_visual_findings"]:
+                            st.markdown(f"- {item}")
 
-            st.markdown("#### Anticipated Critiques & Fact-Based Counters")
-            for item in pr.get("anticipated_critiques_and_counters", []):
-                st.markdown(f"- **Critique:** {item.get('critique', '')}\n  - **Counter:** {item.get('counter', '')}")
+            with t_media:
+                st.markdown("### Extracted High-Res Video Links")
+                if post["video_links"]:
+                    for v in post["video_links"]:
+                        st.markdown(f"- **{v['quality']}:** [Open / Download Direct Video]({v['url']})")
+                else:
+                    st.info("No direct downloadable video stream exposed by this URL (cloud IPs are sometimes blocked by YouTube; running locally unlocks full yt-dlp streams).")
 
-            st.markdown("**Priority Districts & Media Beats:** " + ", ".join(pr.get("target_media_and_districts", [])))
+                st.markdown("### Extracted High-Res Images from Source URL")
+                if post["image_urls"]:
+                    cols = st.columns(min(3, len(post["image_urls"])))
+                    for i, img_url in enumerate(post["image_urls"]):
+                        with cols[i % 3]:
+                            st.image(img_url, use_container_width=True)
+                            st.markdown(f"[Open Full Resolution]({img_url})")
+                else:
+                    st.info("No high-resolution images found directly on the pasted page.")
 
-        with tab3:
-            st.markdown("#### Extracted Image Text (OCR) & Visual Cues")
-            for item in analysis.get("ocr_and_visual_findings", []):
-                st.markdown(f"- {item}")
-            st.markdown("#### Raw Post Metadata & Copy")
-            st.json({"platform": post["platform"], "author": post["author"], "metrics": post["metrics"]})
-            st.text_area("Extracted Post / Transcript", post["text"], height=220)
+                st.markdown("### Clean Extracted Links")
+                if post["extracted_links"]:
+                    for lnk in post["extracted_links"]:
+                        st.markdown(f"- {lnk}")
+                else:
+                    st.info("No outbound links found.")
 
-        with tab4:
-            if post["image_urls"]:
-                st.markdown("#### Original Post Visuals")
-                cols = st.columns(min(3, len(post["image_urls"])))
-                for i, img_url in enumerate(post["image_urls"]):
-                    with cols[i % 3]:
-                        st.image(img_url, use_container_width=True)
-                        st.markdown(f"[Open Original]({img_url})")
+        # Shared Tabs across Both Modes
+        with t_viral:
+            st.markdown("### Viral Clean Visual Concepts (Strictly NO TEXT on Images)")
+            for idx, idea in enumerate(analysis.get("viral_no_text_image_ideas", []), 1):
+                with st.container(border=True):
+                    st.markdown(f"#### {idx}. {idea.get('style_type', 'Viral Visual')}")
+                    st.markdown(f"**Best Used For:** {idea.get('scene_or_usage', '')}")
+                    st.markdown(f"**Why It Hooks Viewers:** {idea.get('why_it_goes_viral', '')}")
+                    st.markdown(f"**Clean Stock / Web Search Term:** `{idea.get('clean_search_query', '')}`")
+                    st.markdown("**Ready-to-Copy AI Image Prompt (Zero Text):**")
+                    st.code(idea.get("ai_image_prompt_no_text", ""), language=None)
 
-            st.markdown("#### Wikimedia Commons High-Res Visuals (Free & Usage-Safe)")
-            if wiki_images:
-                wcols = st.columns(3)
-                for i, img in enumerate(wiki_images):
-                    with wcols[i % 3]:
-                        st.image(img["thumb_url"], caption=f"{img['title']} ({img['width']}x{img['height']})", use_container_width=True)
-                        st.markdown(f"[Download High-Res]({img['full_url']})")
+        with t_wiki:
+            st.markdown("### Wikipedia & Wikimedia Commons High-Res Photos")
+            render_image_grid(wiki_imgs, "No clean Wikipedia/Wikimedia photos matched these queries.")
+            st.markdown("### Openverse Clean Photographs (Free CC-Licensed)")
+            render_image_grid(openverse_imgs, "No Openverse photographs matched these queries.")
+
+        with t_rel:
+            st.markdown("### Related Websites Covering This Topic / Place / Incident")
+            if related_sites:
+                for s in related_sites:
+                    st.markdown(f"- **[{s['title']}]({s['url']})** — {s['snippet'][:140]}...")
             else:
-                st.info("No matching Wikimedia photos found for this query — try adding a broader location/topic term.")
+                st.info("No related websites returned on this query.")
+            st.markdown("### High-Res Related Images for Editing (Topic / Place / Incident)")
+            render_image_grid(related_imgs, "No text-free related web photos passed the filter (try turning off Strict AI No-Text Filter in the sidebar if you want to inspect all results).")
+
+        with t_broll:
+            st.markdown("### B-Roll Video Clips (Wikimedia Commons, Pixabay & Web)")
+            if not pixabay_key:
+                st.info("Want instant playable 1080p/4K stock B-roll MP4s? Add a free Pixabay API key in the sidebar (pixabay.com/api/docs/).")
+            if broll_clips:
+                bcols = st.columns(2)
+                for i, clip in enumerate(broll_clips):
+                    with bcols[i % 2]:
+                        with st.container(border=True):
+                            st.markdown(f"**{clip['title']}**")
+                            st.caption(f"{clip['source']} | {clip['resolution']} | {clip['duration']}")
+                            if clip.get("playable"):
+                                st.video(clip["video_url"])
+                            st.markdown(f"[Download / Open Video]({clip['video_url']})")
+            else:
+                st.info("No B-roll clips found for these queries yet.")
