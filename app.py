@@ -447,11 +447,15 @@ Return ONLY valid JSON with this exact schema:
             cfg = types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 tools=[types.Tool(url_context=types.UrlContext())],
+                temperature=0.2,
+                max_output_tokens=8192,
             )
         else:
             cfg = types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 response_mime_type="application/json",
+                temperature=0.2,
+                max_output_tokens=8192,
             )
 
         try:
@@ -472,9 +476,20 @@ Return ONLY valid JSON with this exact schema:
             else:
                 raise first_err
 
-        raw_out = resp.text.strip()
+       raw_out = resp.text.strip()
         m_json = re.search(r"\{.*\}", raw_out, re.DOTALL)
-        parsed = json.loads(m_json.group(0) if m_json else raw_out)
+        json_text = m_json.group(0) if m_json else raw_out
+        try:
+            parsed = json.loads(json_text)
+        except json.JSONDecodeError:
+            try:
+                parsed = json.loads(re.sub(r",\s*([}\]])", r"\1", json_text))
+            except json.JSONDecodeError:
+                backup = next((m for m in FALLBACK_MODELS if m != used_model), used_model)
+                resp, used_model = generate_with_fallback(client, backup, contents, cfg)
+                retry_txt = resp.text.strip()
+                m_retry = re.search(r"\{.*\}", retry_txt, re.DOTALL)
+                parsed = json.loads(re.sub(r",\s*([}\]])", r"\1", m_retry.group(0) if m_retry else retry_txt))
         if is_script_only:
             parsed["transcript"] = raw_input
         return parsed, source_data, used_model
