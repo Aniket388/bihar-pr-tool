@@ -15,27 +15,15 @@ from youtube_transcript_api import YouTubeTranscriptApi
 st.set_page_config(page_title="Video Context & Wikipedia Media Extractor", layout="wide")
 
 WIKI_HEADERS = {
-    "User-Agent": "BiharPRWikiExtractor/3.0 (https://streamlit.app; contact@biharpr.local)"
+    "User-Agent": "BiharPRWikiExtractor/3.2 (https://streamlit.app; contact@biharpr.local)"
 }
 
-# Verified active Gemini models with automatic fallback on 503/429 spikes
 FALLBACK_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
     "gemini-helium",
 ]
-
-# Skip Wikipedia UI/template icons for photos only (never applied to video/audio)
-WIKI_ICON_WORDS = (
-    "commons-logo", "wikimedia", "wikisource", "wikiquote", "wikibooks", "wikinews",
-    "wiktionary", "wikidata", "wikivoyage", "padlock", "ambox", "question_book",
-    "edit-clear", "crystal_clear", "nuvola_", "gnome-", "oojs_ui", "symbol_",
-    "icon", "logo", "emblem", "coat_of_arms", "flag_of", "seal_of", "stub",
-    "red_pog", "increase2", "decrease2", "steady2", "loudspeaker", "sound-icon",
-    "folder_hexagonal", "portal-puzzle", "text_document", "disambig", "merge-arrow",
-    "lock-green", "semi-protection", "featured_article", "good_article",
-)
 
 
 def generate_with_fallback(client: genai.Client, preferred_model: str, contents, config: types.GenerateContentConfig):
@@ -104,7 +92,7 @@ def extract_x_post_media(url: str) -> dict:
     resp = requests.get(f"https://api.fxtwitter.com/{user}/status/{tweet_id}", headers=WIKI_HEADERS, timeout=12)
     if not resp.ok:
         raise RuntimeError(f"Could not read X post (HTTP {resp.status_code}).")
-    tweet = (resp.json().get("tweet") or resp.json().get("status") or {})
+    tweet = resp.json().get("tweet") or resp.json().get("status") or {}
     media = tweet.get("media") or {}
 
     video_url = ""
@@ -133,7 +121,6 @@ def extract_x_post_media(url: str) -> dict:
 
 
 def upload_media_bytes_to_gemini(client: genai.Client, data: bytes, mime_type: str, suffix: str):
-    """Uses inline bytes for small clips (<15MB) or Gemini File API for larger video/audio files."""
     if len(data) < 15 * 1024 * 1024:
         return types.Part.from_bytes(data=data, mime_type=mime_type), None
 
@@ -176,8 +163,8 @@ You are a Senior Video Researcher & Bihar Political/Governance PR Analyst.
 YOUR JOB (STRICT ORDER):
 1. TRANSCRIBE FIRST: If a video or audio input is provided, produce an accurate, clean verbatim transcript of everything spoken (in the original spoken Hindi/Hinglish/English) plus note any key on-screen text/names/banners shown in the video.
 2. UNDERSTAND CONTEXT: Deeply understand what happened, why it happened, the need, key people, exact Bihar/Indian locations, government departments, schemes, historical background, and how it impacts the Bihar Government (including CM Samrat Choudhary if relevant) and the people of Bihar.
-3. CHOOSE EXACT WIKIPEDIA ARTICLES: Based strictly on the understood context, select 5 to 8 REAL Wikipedia article titles that directly cover the exact people, places, institutions, schemes, or events from this video/script.
-   - Give exact English Wikipedia titles (e.g., "Samrat Choudhary", "Patna", "Bihar Legislative Assembly", "Ganges", "Patna Metro").
+3. CHOOSE EXACT WIKIPEDIA ARTICLES: Based strictly on the understood context, select 6 to 8 REAL Wikipedia article titles that directly cover the exact people, places, institutions, culture, schemes, or events from this video/script.
+   - Give exact English Wikipedia titles (e.g., "Samrat Choudhary", "Patna", "Bapu Sabhagar", "Music of Bihar", "Folk music of India").
    - Also include up to 3 Hindi Wikipedia titles if relevant for local Bihar leaders/places.
    - Never guess generic or unrelated topics. Every chosen Wikipedia article must directly match the context of the video/script.
 
@@ -206,8 +193,6 @@ Return ONLY valid JSON with this exact schema:
 """
 
     contents = []
-    source_note = ""
-
     try:
         if input_mode == "YouTube Link":
             canonical_yt, video_id = normalize_youtube_url(url)
@@ -217,23 +202,13 @@ Return ONLY valid JSON with this exact schema:
                 "First transcribe all spoken words accurately, read any on-screen text, understand the full context, "
                 "and then pick the exact Wikipedia articles on the same topic."
             )
-            source_note = canonical_yt
-
             try:
                 resp, used_model = generate_with_fallback(
-                    client,
-                    model_id,
-                    contents,
-                    types.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        response_mime_type="application/json",
-                        temperature=0.2,
-                    ),
+                    client, model_id, contents,
+                    types.GenerateContentConfig(system_instruction=system_prompt, response_mime_type="application/json", temperature=0.2),
                 )
-                raw = re.sub(r"^```json\s*|\s*```$", "", resp.text.strip())
-                return json.loads(raw), used_model
+                return json.loads(re.sub(r"^```json\s*|\s*```$", "", resp.text.strip())), used_model
             except Exception as yt_err:
-                # Fallback if YouTube URL preview fails on a specific video: try captions
                 captions = fetch_youtube_captions_fallback(video_id)
                 if not captions:
                     raise RuntimeError(
@@ -245,7 +220,6 @@ Return ONLY valid JSON with this exact schema:
         elif input_mode == "X (Twitter) Post / Video Link":
             x_data = extract_x_post_media(url)
             prompt_text = f"X Post by {x_data['author']}:\n{x_data['text']}\n\nTranscribe any attached video/audio, read any attached image text, understand full context, and choose exact Wikipedia articles."
-
             if x_data["video_url"]:
                 v_resp = requests.get(x_data["video_url"], headers=WIKI_HEADERS, timeout=25)
                 v_resp.raise_for_status()
@@ -264,28 +238,16 @@ Return ONLY valid JSON with this exact schema:
             ext = os.path.splitext(uploaded_file.name)[1] or ".mp4"
             media_part, remote_file_name = upload_media_bytes_to_gemini(client, file_bytes, mime, ext)
             contents.append(media_part)
-            contents.append(
-                "Transcribe this entire video/audio file accurately first, understand its full context, "
-                "and select exact Wikipedia articles matching the context."
-            )
+            contents.append("Transcribe this entire video/audio file accurately first, understand its full context, and select exact Wikipedia articles matching the context.")
 
-        else:  # Script Mode
-            contents.append(
-                f"Analyze this script completely, understand its full context, and choose exact Wikipedia articles on the same topic:\n\n{script_text}"
-            )
+        else:
+            contents.append(f"Analyze this script completely, understand its full context, and choose exact Wikipedia articles on the same topic:\n\n{script_text}")
 
         resp, used_model = generate_with_fallback(
-            client,
-            model_id,
-            contents,
-            types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                response_mime_type="application/json",
-                temperature=0.2,
-            ),
+            client, model_id, contents,
+            types.GenerateContentConfig(system_instruction=system_prompt, response_mime_type="application/json", temperature=0.2),
         )
-        raw = re.sub(r"^```json\s*|\s*```$", "", resp.text.strip())
-        return json.loads(raw), used_model
+        return json.loads(re.sub(r"^```json\s*|\s*```$", "", resp.text.strip())), used_model
     finally:
         if remote_file_name:
             try:
@@ -294,13 +256,11 @@ Return ONLY valid JSON with this exact schema:
                 pass
 
 
-# ---------- 3. STAGE 2 & 3: RESOLVE WIKIPEDIA ARTICLES & EXTRACT ONLY THEIR MEDIA ----------
+# ---------- 3. STAGE 2 & 3: RESOLVE WIKIPEDIA ARTICLES & EXTRACT EVERY IMAGE, VIDEO & AUDIO ----------
 
 def resolve_wikipedia_article(title: str, lang: str = "en") -> dict | None:
-    """Verifies a real Wikipedia article exists (resolving redirects or closest exact search hit)."""
     api_url = f"https://{lang}.wikipedia.org/w/api.php"
     try:
-        # 1. Try direct page lookup with redirects enabled
         r = requests.get(
             api_url,
             params={
@@ -312,7 +272,8 @@ def resolve_wikipedia_article(title: str, lang: str = "en") -> dict | None:
                 "explaintext": 1,
                 "exsentences": 3,
                 "inprop": "url",
-                "pithumbsize": 1600,
+                "piprop": "original|thumbnail",
+                "pithumbsize": 1200,
                 "format": "json",
             },
             headers=WIKI_HEADERS,
@@ -327,10 +288,10 @@ def resolve_wikipedia_article(title: str, lang: str = "en") -> dict | None:
                         "title": page.get("title", title),
                         "url": page.get("fullurl", f"https://{lang}.wikipedia.org/wiki/{title.replace(' ', '_')}"),
                         "summary": page.get("extract", ""),
-                        "lead_image": (page.get("thumbnail") or {}).get("source", ""),
+                        "original_image": page.get("original") or {},
+                        "thumb_image": page.get("thumbnail") or {},
                     }
 
-        # 2. Fallback: Wikipedia's own article search to find the exact canonical title
         sr = requests.get(
             api_url,
             params={"action": "query", "list": "search", "srsearch": title, "srlimit": 1, "format": "json"},
@@ -339,123 +300,140 @@ def resolve_wikipedia_article(title: str, lang: str = "en") -> dict | None:
         )
         if sr.ok:
             hits = (sr.json().get("query") or {}).get("search") or []
-            if hits:
-                found_title = hits[0]["title"]
-                if found_title.lower() != title.lower():
-                    return resolve_wikipedia_article(found_title, lang)
+            if hits and hits[0]["title"].lower() != title.lower():
+                return resolve_wikipedia_article(hits[0]["title"], lang)
     except Exception:
         pass
     return None
 
 
-def extract_media_from_wikipedia_page(article: dict) -> tuple[list[dict], list[dict], list[dict]]:
-    """
-    Strictly extracts ONLY images, videos, and audio files embedded directly on this Wikipedia article
-    using MediaWiki Action API (generator=images + prop=imageinfo).
-    """
+def extract_all_media_from_wikipedia_page(article: dict) -> tuple[list[dict], list[dict], list[dict]]:
+    """Extracts EVERY image, video, and audio file present on this Wikipedia article — no width or filename filters."""
     api_url = f"https://{article['lang']}.wikipedia.org/w/api.php"
     images, videos, audios = [], [], []
     seen_urls = set()
 
-    try:
-        r = requests.get(
-            api_url,
-            params={
+    # 1. Include main article lead/infobox image first
+    orig = article.get("original_image") or {}
+    thumb = article.get("thumb_image") or {}
+    if orig.get("source"):
+        seen_urls.add(orig["source"])
+        images.append({
+            "title": f"{article['title']} (Main Photo)",
+            "thumb_url": thumb.get("source") or orig["source"],
+            "full_url": orig["source"],
+            "desc_url": article["url"],
+            "article_title": article["title"],
+            "article_url": article["url"],
+            "width": orig.get("width") or 0,
+            "height": orig.get("height") or 0,
+            "is_lead": True,
+        })
+
+    # 2. Paginate through ALL embedded files on the Wikipedia page
+    cont_params = {}
+    for _ in range(15):
+        try:
+            params = {
                 "action": "query",
                 "titles": article["title"],
                 "redirects": 1,
                 "generator": "images",
-                "gimlimit": 50,
+                "gimlimit": "max",
                 "prop": "imageinfo",
                 "iiprop": "url|size|mime|mediatype",
-                "iiurlwidth": 1600,
+                "iiurlwidth": 1200,
                 "format": "json",
-            },
-            headers=WIKI_HEADERS,
-            timeout=12,
-        )
-        if not r.ok:
-            return images, videos, audios
+                **cont_params,
+            }
+            r = requests.get(api_url, params=params, headers=WIKI_HEADERS, timeout=12)
+            if not r.ok:
+                break
+            data = r.json()
+            pages = (data.get("query") or {}).get("pages") or {}
 
-        pages = (r.json().get("query") or {}).get("pages") or {}
-        for page in pages.values():
-            file_title = page.get("title", "").replace("File:", "")
-            info = (page.get("imageinfo") or [{}])[0]
-            full_url = info.get("url", "")
-            if not full_url or full_url in seen_urls:
-                continue
-
-            mime = (info.get("mime") or "").lower()
-            mtype = (info.get("mediatype") or "").upper()
-            width = info.get("width") or 0
-            height = info.get("height") or 0
-            size_bytes = info.get("size") or 0
-            desc_url = info.get("descriptionurl") or article["url"]
-
-            # 1. VIDEO files embedded on the Wikipedia page
-            if mtype == "VIDEO" or mime.startswith("video/") or full_url.lower().endswith((".webm", ".ogv", ".mp4")):
-                seen_urls.add(full_url)
-                videos.append({
-                    "title": file_title,
-                    "url": full_url,
-                    "desc_url": desc_url,
-                    "article_title": article["title"],
-                    "article_url": article["url"],
-                    "mime": mime,
-                    "resolution": f"{width}x{height}" if width else "Original",
-                    "size_mb": round(size_bytes / (1024 * 1024), 2) if size_bytes else 0,
-                })
-                continue
-
-            # 2. AUDIO files embedded on the Wikipedia page
-            if mtype == "AUDIO" or mime.startswith("audio/") or full_url.lower().endswith((".ogg", ".oga", ".mp3", ".wav", ".flac")):
-                seen_urls.add(full_url)
-                audios.append({
-                    "title": file_title,
-                    "url": full_url,
-                    "desc_url": desc_url,
-                    "article_title": article["title"],
-                    "article_url": article["url"],
-                    "mime": mime,
-                    "size_mb": round(size_bytes / (1024 * 1024), 2) if size_bytes else 0,
-                })
-                continue
-
-            # 3. HIGH-RES BITMAP PHOTOGRAPHS embedded on the Wikipedia page
-            if mtype == "BITMAP" and mime in ("image/jpeg", "image/png", "image/webp") and width >= 600:
-                lower_check = f"{file_title} {full_url}".lower()
-                if any(bad in lower_check for bad in WIKI_ICON_WORDS):
+            for page in pages.values():
+                file_title = page.get("title", "").replace("File:", "")
+                info_list = page.get("imageinfo") or []
+                if not info_list:
                     continue
-                seen_urls.add(full_url)
-                is_lead = bool(article.get("lead_image") and file_title.replace(" ", "_") in article["lead_image"])
-                images.append({
-                    "title": file_title,
-                    "thumb_url": info.get("thumburl") or full_url,
-                    "full_url": full_url,
-                    "desc_url": desc_url,
-                    "article_title": article["title"],
-                    "article_url": article["url"],
-                    "width": width,
-                    "height": height,
-                    "is_lead": is_lead,
-                })
-    except Exception:
-        pass
+                info = info_list[0]
+                full_url = info.get("url", "")
+                if not full_url or full_url in seen_urls:
+                    continue
 
-    # Put main infobox portrait/lead photo first, then highest resolution
+                mime = (info.get("mime") or "").lower()
+                mtype = (info.get("mediatype") or "").upper()
+                width = info.get("width") or 0
+                height = info.get("height") or 0
+                size_bytes = info.get("size") or 0
+                desc_url = info.get("descriptionurl") or article["url"]
+
+                if mtype == "VIDEO" or mime.startswith("video/") or full_url.lower().endswith((".webm", ".ogv", ".mp4")):
+                    seen_urls.add(full_url)
+                    videos.append({
+                        "title": file_title,
+                        "url": full_url,
+                        "desc_url": desc_url,
+                        "article_title": article["title"],
+                        "article_url": article["url"],
+                        "mime": mime,
+                        "resolution": f"{width}x{height}" if width else "Original",
+                        "size_mb": round(size_bytes / (1024 * 1024), 2) if size_bytes else 0,
+                    })
+                    continue
+
+                if mtype == "AUDIO" or mime.startswith("audio/") or full_url.lower().endswith((".ogg", ".oga", ".mp3", ".wav", ".flac")):
+                    seen_urls.add(full_url)
+                    audios.append({
+                        "title": file_title,
+                        "url": full_url,
+                        "desc_url": desc_url,
+                        "article_title": article["title"],
+                        "article_url": article["url"],
+                        "mime": mime,
+                        "size_mb": round(size_bytes / (1024 * 1024), 2) if size_bytes else 0,
+                    })
+                    continue
+
+                if (
+                    mtype in ("BITMAP", "DRAWING")
+                    or mime.startswith("image/")
+                    or full_url.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".tif", ".tiff"))
+                ):
+                    seen_urls.add(full_url)
+                    images.append({
+                        "title": file_title,
+                        "thumb_url": info.get("thumburl") or full_url,
+                        "full_url": full_url,
+                        "desc_url": desc_url,
+                        "article_title": article["title"],
+                        "article_url": article["url"],
+                        "width": width,
+                        "height": height,
+                        "is_lead": False,
+                    })
+
+            if "continue" in data:
+                cont_params = data["continue"]
+            else:
+                break
+        except Exception:
+            break
+
+    # Put main photo and largest photos at the top of each article's gallery
     images.sort(key=lambda x: (x["is_lead"], x["width"] * x["height"]), reverse=True)
     return images, videos, audios
 
 
-def gather_wikipedia_only_assets(analysis: dict) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+def gather_wikipedia_only_assets(analysis: dict) -> tuple[list[dict], list[dict], list[dict]]:
     en_specs = analysis.get("english_wikipedia_articles") or []
     hi_specs = analysis.get("hindi_wikipedia_articles") or []
 
     jobs = [(item.get("title", ""), item.get("why_relevant", ""), "en") for item in en_specs if item.get("title")]
     jobs += [(item.get("title", ""), item.get("why_relevant", ""), "hi") for item in hi_specs if item.get("title")]
 
-    articles = []
-    seen_articles = set()
+    articles, seen_articles = [], set()
 
     def resolve_job(job):
         title, reason, lang = job
@@ -472,31 +450,32 @@ def gather_wikipedia_only_assets(analysis: dict) -> tuple[list[dict], list[dict]
                     seen_articles.add(key)
                     articles.append(art)
 
-    all_images, all_videos, all_audios = [], [], []
-    seen_img, seen_vid, seen_aud = set(), set(), set()
+    all_videos, all_audios = [], []
+    seen_vid, seen_aud = set(), set()
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        for imgs, vids, auds in pool.map(extract_media_from_wikipedia_page, articles):
-            for im in imgs:
-                if im["full_url"] not in seen_img:
-                    seen_img.add(im["full_url"])
-                    all_images.append(im)
-            for v in vids:
-                if v["url"] not in seen_vid:
-                    seen_vid.add(v["url"])
-                    all_videos.append(v)
-            for a in auds:
-                if a["url"] not in seen_aud:
-                    seen_aud.add(a["url"])
-                    all_audios.append(a)
+        results = list(pool.map(extract_all_media_from_wikipedia_page, articles))
 
-    return articles, all_images, all_videos, all_audios
+    for art, (imgs, vids, auds) in zip(articles, results):
+        art["images"] = imgs
+        art["videos"] = vids
+        art["audios"] = auds
+        for v in vids:
+            if v["url"] not in seen_vid:
+                seen_vid.add(v["url"])
+                all_videos.append(v)
+        for a in auds:
+            if a["url"] not in seen_aud:
+                seen_aud.add(a["url"])
+                all_audios.append(a)
+
+    return articles, all_videos, all_audios
 
 
 # ---------- 4. CLEAN STREAMLIT INTERFACE ----------
 
-st.title("Video Context & Wikipedia High-Res Media Extractor")
-st.caption("1) Transcribe video & understand context -> 2) Match exact Wikipedia articles -> 3) Extract high-res images, video & audio ONLY from those Wikipedia pages.")
+st.title("Video Context & Wikipedia Media Extractor")
+st.caption("1) Transcribe video & understand context -> 2) Match exact Wikipedia articles -> 3) Extract EVERY image, video & audio present in those Wikipedia pages.")
 
 try:
     secret_gemini = st.secrets.get("GEMINI_API_KEY", "")
@@ -508,7 +487,6 @@ with st.sidebar:
     api_key = st.text_input("Google AI Studio API Key", value=secret_gemini or os.getenv("GEMINI_API_KEY", ""), type="password")
     model_id = st.selectbox("Gemini Model (Auto-Fallback On)", FALLBACK_MODELS)
     output_lang = st.selectbox("Analysis Language", ["Bilingual (English + Hindi)", "Hindi (Devanagari)", "English"])
-    min_width = st.slider("Minimum Image Width (px)", min_value=500, max_value=2000, value=800, step=100)
 
 input_mode = st.radio(
     "Input Source:",
@@ -525,7 +503,7 @@ elif input_mode == "Upload Video / Audio File":
 else:
     script_text = st.text_area("Paste Video Script (Hindi / Hinglish / English)", height=180)
 
-if st.button("Transcribe, Understand Context & Extract Wikipedia Media", type="primary", use_container_width=True):
+if st.button("Transcribe, Understand Context & Extract All Wikipedia Media", type="primary", use_container_width=True):
     if not api_key:
         st.error("Add your free Google AI Studio API key in the sidebar or Streamlit Secrets.")
         st.stop()
@@ -548,22 +526,37 @@ if st.button("Transcribe, Understand Context & Extract Wikipedia Media", type="p
             st.error(f"Transcription / Analysis error: {e}")
             st.stop()
 
-    with st.spinner("Step 2/2: Fetching matched Wikipedia pages and extracting high-res images, video & audio..."):
-        articles, wiki_images, wiki_videos, wiki_audios = gather_wikipedia_only_assets(analysis)
+    with st.spinner("Step 2/2: Fetching matched Wikipedia articles and extracting every image, video & audio..."):
+        articles, wiki_videos, wiki_audios = gather_wikipedia_only_assets(analysis)
 
-    # Apply user's resolution filter (keep lead images if above 600px, otherwise honor slider)
-    filtered_images = [im for im in wiki_images if im["width"] >= min_width or (im["is_lead"] and im["width"] >= 600)]
+    st.session_state["last_result"] = {
+        "analysis": analysis,
+        "used_model": used_model,
+        "articles": articles,
+        "wiki_videos": wiki_videos,
+        "wiki_audios": wiki_audios,
+    }
+
+if "last_result" in st.session_state:
+    res = st.session_state["last_result"]
+    analysis = res["analysis"]
+    used_model = res["used_model"]
+    articles = res["articles"]
+    wiki_videos = res["wiki_videos"]
+    wiki_audios = res["wiki_audios"]
+
+    total_images = sum(len(art.get("images", [])) for art in articles)
 
     st.subheader(analysis.get("headline", "Context & Wikipedia Assets Ready"))
     st.caption(
         f"Model: **{used_model}** | Matched Wikipedia Articles: **{len(articles)}** | "
-        f"High-Res Images: **{len(filtered_images)}** | Videos: **{len(wiki_videos)}** | Audio: **{len(wiki_audios)}**"
+        f"Total Wikipedia Images: **{total_images}** | Videos: **{len(wiki_videos)}** | Audio: **{len(wiki_audios)}**"
     )
 
     tab1, tab2, tab3, tab4 = st.tabs([
         "1. Transcript & Context",
         f"2. Wikipedia Articles ({len(articles)})",
-        f"3. High-Res Wikipedia Images ({len(filtered_images)})",
+        f"3. All Wikipedia Images ({total_images})",
         f"4. Wikipedia Video & Audio ({len(wiki_videos) + len(wiki_audios)})",
     ])
 
@@ -597,27 +590,36 @@ if st.button("Transcribe, Understand Context & Extract Wikipedia Media", type="p
         for art in articles:
             with st.container(border=True):
                 lang_tag = "EN Wikipedia" if art["lang"] == "en" else "HI Wikipedia"
-                st.markdown(f"#### [{art['title']}]({art['url']})  `{lang_tag}`")
+                st.markdown(f"#### [{art['title']}]({art['url']})  `{lang_tag}` — {len(art.get('images', []))} images")
                 if art.get("why_relevant"):
                     st.caption(f"Why selected: {art['why_relevant']}")
                 if art.get("summary"):
                     st.write(art["summary"])
 
     with tab3:
-        if not filtered_images:
-            st.info("No high-resolution images matched your minimum width slider on these Wikipedia pages. Try lowering the slider in the sidebar.")
+        if total_images == 0:
+            st.info("None of the matched Wikipedia articles contain any images.")
         else:
-            cols = st.columns(3)
-            for i, img in enumerate(filtered_images):
-                with cols[i % 3]:
-                    st.image(img["thumb_url"], use_container_width=True)
-                    st.caption(
-                        f"**{img['article_title']}** — {img['width']}×{img['height']} px\n\n{img['title']}"
-                    )
-                    st.markdown(f"[Download Original High-Res]({img['full_url']}) | [Wikipedia Page]({img['article_url']})")
+            for art in articles:
+                imgs = art.get("images", [])
+                if not imgs:
+                    continue
+                lang_tag = "EN" if art["lang"] == "en" else "HI"
+                st.markdown(f"### [{art['title']}]({art['url']}) `{lang_tag}` — {len(imgs)} images")
+                cols = st.columns(4)
+                for i, img in enumerate(imgs):
+                    with cols[i % 4]:
+                        try:
+                            st.image(img["thumb_url"], use_container_width=True)
+                        except Exception:
+                            st.caption("Preview unavailable — use download link below")
+                        dims = f"{img['width']}×{img['height']} px" if img.get("width") else ""
+                        st.caption(f"{img['title']} ({dims})")
+                        st.markdown(f"[Download Original]({img['full_url']}) | [File Page]({img['desc_url']})")
+                st.divider()
 
     with tab4:
-        st.markdown("### High-Resolution Videos on Matched Wikipedia Pages")
+        st.markdown("### Videos on Matched Wikipedia Pages")
         if wiki_videos:
             for v in wiki_videos:
                 with st.container(border=True):
