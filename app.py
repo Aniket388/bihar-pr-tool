@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, urljoin, urlparse
 
@@ -27,8 +28,18 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
 }
 WIKI_HEADERS = {
-    "User-Agent": "BiharPRVisualStudio/2.0 (https://streamlit.app; contact@biharpr.local)"
+    "User-Agent": "BiharPRVisualStudio/2.1 (https://streamlit.app; contact@biharpr.local)"
 }
+
+# Verified fallback chain if one Gemini model hits 503 High Demand or 429 Rate Limit
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+]
 
 BAD_IMAGE_WORDS = (
     "logo", "icon", "avatar", "sprite", "badge", "pixel", "blank", "spacer",
@@ -42,9 +53,42 @@ def looks_like_clean_photo_url(url: str, title: str = "") -> bool:
     if not url or not url.startswith("http"):
         return False
     check = f"{url} {title}".lower()
-    if any(bad in check for bad in BAD_IMAGE_WORDS):
-        return False
-    return True
+    return not any(bad in check for bad in BAD_IMAGE_WORDS)
+
+
+def generate_with_fallback(client: genai.Client, preferred_model: str, contents, config: types.GenerateContentConfig):
+    """Automatically retries and switches to backup Gemini models on 503/429 spikes."""
+    ordered_models = [preferred_model] + [m for m in FALLBACK_MODELS if m != preferred_model]
+    last_error = None
+
+    for model_name in ordered_models:
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+                return resp, model_name
+            except Exception as e:
+                last_error = e
+                err_str = str(e).upper()
+                transient = any(
+                    code in err_str
+                    for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "HIGH DEMAND", "OVERLOADED", "500", "504", "404", "NOT_FOUND")
+                )
+                if not transient:
+                    # Permanent error like invalid API key (400/403) — stop immediately
+                    raise e
+                if attempt == 0 and ("503" in err_str or "UNAVAILABLE" in err_str):
+                    time.sleep(1.5)
+                    continue
+                # Move directly to the next healthy fallback model
+                break
+
+    raise RuntimeError(
+        f"All Gemini backup models are currently busy. Wait 30 seconds and try again. Last error: {last_error}"
+    )
 
 
 # ---------- 1. CLEAN MEDIA & LINK EXTRACTORS ----------
@@ -61,7 +105,6 @@ def detect_platform(url: str) -> str:
 
 
 def extract_ytdlp_media(url: str) -> tuple[list[dict], list[str], dict]:
-    """Extracts direct high-res video links & high-res thumbnails without downloading files."""
     video_links, image_urls, meta = [], [], {}
     if not yt_dlp:
         return video_links, image_urls, meta
@@ -80,7 +123,6 @@ def extract_ytdlp_media(url: str) -> tuple[list[dict], list[str], dict]:
                 "view_count": info.get("view_count", "N/A"),
             }
 
-            # Highest-resolution video streams
             formats = info.get("formats") or []
             ranked = []
             for f in formats:
@@ -105,7 +147,6 @@ def extract_ytdlp_media(url: str) -> tuple[list[dict], list[str], dict]:
                 if len(video_links) >= 4:
                     break
 
-            # High-res thumbnails
             thumbs = info.get("thumbnails") or []
             thumbs_sorted = sorted(thumbs, key=lambda t: (t.get("width") or 0), reverse=True)
             for t in thumbs_sorted[:3]:
@@ -267,7 +308,6 @@ def extract_youtube(url: str) -> dict:
 
 
 def extract_webpage_media(url: str, platform_label: str = "Web Link") -> dict:
-    """Extracts ONLY clean text summary, high-res video links, high-res images, and outbound links."""
     video_links, yt_thumbs, yt_meta = extract_ytdlp_media(url)
     images = list(yt_thumbs)
     links = []
@@ -423,7 +463,6 @@ def fetch_wikipedia_and_wikimedia_photos(queries: list[str], limit_per_query: in
 
 
 def fetch_openverse_photos(queries: list[str], limit_per_query: int = 3) -> list[dict]:
-    """Keyless Creative Commons photograph search (category=photograph keeps text graphics out)."""
     results, seen = [], set()
 
     def search_one(q: str):
@@ -466,13 +505,11 @@ def fetch_openverse_photos(queries: list[str], limit_per_query: int = 3) -> list
 
 
 def fetch_related_websites_and_images(queries: list[str]) -> tuple[list[dict], list[dict]]:
-    """Finds related articles about the same topic/place/incident and scrapes their clean editorial photos."""
     related_sites, related_images = [], []
     seen_sites, seen_imgs = set(), set()
     if not DDGS:
         return related_sites, related_images
 
-    # 1. Discover related websites/articles
     for q in queries[:3]:
         try:
             hits = DDGS().text(q, max_results=3) or []
@@ -484,7 +521,6 @@ def fetch_related_websites_and_images(queries: list[str]) -> tuple[list[dict], l
         except Exception:
             pass
 
-    # 2. Scrape clean high-res editorial images from those related websites
     def scrape_site_images(site: dict):
         found = []
         try:
@@ -529,7 +565,6 @@ def fetch_related_websites_and_images(queries: list[str]) -> tuple[list[dict], l
                     seen_imgs.add(item["full_url"])
                     related_images.append(item)
 
-    # 3. Also run Large Photo web search for exact topic/place/incident visuals
     for q in queries[:3]:
         try:
             imgs = DDGS().images(q, type_image="photo", size="Large", max_results=4) or []
@@ -555,10 +590,8 @@ def fetch_related_websites_and_images(queries: list[str]) -> tuple[list[dict], l
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_broll_videos(queries: list[str], pixabay_key: str) -> list[dict]:
-    """Fetches free HD B-roll clips from Pixabay (if free key added) + Wikimedia Commons + Web video links."""
     clips, seen = [], set()
 
-    # 1. Pixabay Free Video API (cached 24h per Pixabay guidelines)
     if pixabay_key:
         for q in queries[:4]:
             try:
@@ -586,7 +619,6 @@ def fetch_broll_videos(queries: list[str], pixabay_key: str) -> list[dict]:
             except Exception:
                 pass
 
-    # 2. Wikimedia Commons Free Videos (No API key needed)
     for q in queries[:3]:
         try:
             params = {
@@ -613,7 +645,6 @@ def fetch_broll_videos(queries: list[str], pixabay_key: str) -> list[dict]:
         except Exception:
             pass
 
-    # 3. Web B-Roll Discovery Links via DDGS (fallback reference clips)
     if DDGS and len(clips) < 4:
         for q in queries[:2]:
             try:
@@ -637,24 +668,26 @@ def fetch_broll_videos(queries: list[str], pixabay_key: str) -> list[dict]:
     return clips[:12]
 
 
-# ---------- 3. AI NO-TEXT IMAGE VERIFICATION FILTER ----------
+# ---------- 3. SINGLE-CALL AI NO-TEXT IMAGE FILTER (FAIL-SAFE) ----------
 
-def filter_images_no_text(api_key: str, images: list[dict], max_check: int = 10) -> list[dict]:
-    """One fast batched Gemini Vision call to drop any image with readable text, headlines, or watermarks."""
-    if not images:
-        return []
-    subset = images[:max_check]
+def filter_images_no_text_combined(api_key: str, preferred_model: str, wiki_images: list[dict], related_images: list[dict]):
+    """Checks both Wikipedia and Web images in ONE single Gemini Vision call (with auto-fallback)."""
+    wiki_sub = wiki_images[:6]
+    rel_sub = related_images[:8]
+    combined = [("wiki", img) for img in wiki_sub] + [("rel", img) for img in rel_sub]
+    if not combined:
+        return wiki_images, related_images
+
     downloaded = []
-
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futs = [(idx, pool.submit(download_image, img["thumb_url"])) for idx, img in enumerate(subset)]
+        futs = [(idx, pool.submit(download_image, item[1]["thumb_url"])) for idx, item in enumerate(combined)]
         for idx, fut in futs:
             blob = fut.result()
             if blob:
                 downloaded.append((idx, blob[0], blob[1]))
 
     if not downloaded:
-        return images
+        return wiki_images, related_images
 
     try:
         client = genai.Client(api_key=api_key)
@@ -663,23 +696,27 @@ def filter_images_no_text(api_key: str, images: list[dict], max_check: int = 10)
             "Return ONLY JSON: {\"clean_indices\": [list of integer indices]}.\n"
             "KEEP an image ONLY if it is a clean photograph/visual with ZERO prominent overlaid text, ZERO YouTube thumbnail titles, "
             "ZERO news tickers/lower-thirds, ZERO posters/infographics/screenshots, and ZERO giant stock watermarks.\n"
-            "Small natural background signs in a real street photo are okay; overlaid graphics or readable banners are NOT okay."
+            "Small natural street signs in a real photo are okay; overlaid graphics or readable banners are NOT okay."
         ]
         for idx, img_bytes, mime in downloaded:
             parts.append(f"Image Index {idx}:")
             parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
 
-        resp = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=parts,
-            config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.0),
+        resp, _ = generate_with_fallback(
+            client,
+            preferred_model,
+            parts,
+            types.GenerateContentConfig(response_mime_type="application/json", temperature=0.0),
         )
         raw = re.sub(r"^```json\s*|\s*```$", "", resp.text.strip())
         keep = set(json.loads(raw).get("clean_indices", []))
-        filtered = [subset[i] for i in range(len(subset)) if i in keep]
-        return filtered if filtered else subset[:4]
+
+        clean_wiki = [item[1] for idx, item in enumerate(combined) if item[0] == "wiki" and idx in keep]
+        clean_rel = [item[1] for idx, item in enumerate(combined) if item[0] == "rel" and idx in keep]
+        return (clean_wiki or wiki_sub[:3]), (clean_rel or rel_sub[:4])
     except Exception:
-        return images
+        # Never crash the app just because image filtering hit a server spike
+        return wiki_images, related_images
 
 
 # ---------- 4. GEMINI MULTIMODAL ANALYSIS (LINK MODE + SCRIPT MODE) ----------
@@ -692,7 +729,7 @@ def analyze_with_gemini(
     image_blobs: list,
     script_or_notes: str,
     language: str,
-) -> dict:
+) -> tuple[dict, str]:
     client = genai.Client(api_key=api_key)
 
     viral_schema_block = """
@@ -787,10 +824,11 @@ Never invent budget numbers not in the source; mark unverified specifics as "Nee
     for img_bytes, mime_type, _ in image_blobs:
         contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
 
-    response = client.models.generate_content(
-        model=model_id,
-        contents=contents,
-        config=types.GenerateContentConfig(
+    response, used_model = generate_with_fallback(
+        client,
+        model_id,
+        contents,
+        types.GenerateContentConfig(
             system_instruction=system_prompt,
             response_mime_type="application/json",
             temperature=0.3,
@@ -798,7 +836,7 @@ Never invent budget numbers not in the source; mark unverified specifics as "Nee
     )
 
     raw_text = re.sub(r"^```json\s*|\s*```$", "", response.text.strip())
-    return json.loads(raw_text)
+    return json.loads(raw_text), used_model
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -837,13 +875,12 @@ def run_pipeline(
     for file_bytes, mime_type, name in uploaded_tuple:
         image_blobs.append((file_bytes, mime_type, name))
 
-    analysis = analyze_with_gemini(api_key, model_id, mode, post, image_blobs, script_or_notes, language)
+    analysis, used_model = analyze_with_gemini(api_key, model_id, mode, post, image_blobs, script_or_notes, language)
 
     wiki_queries = analysis.get("wikipedia_image_queries") or ["Samrat Choudhary", "Patna Bihar"]
     related_queries = analysis.get("related_web_search_queries") or wiki_queries
     broll_queries = analysis.get("broll_video_queries") or ["India infrastructure", "Patna city"]
 
-    # Fetch Wikipedia/Wikimedia, Openverse, Related Websites, and B-Roll in parallel
     with ThreadPoolExecutor(max_workers=4) as pool:
         f_wiki = pool.submit(fetch_wikipedia_and_wikimedia_photos, wiki_queries)
         f_open = pool.submit(fetch_openverse_photos, broll_queries + wiki_queries[:2])
@@ -856,10 +893,9 @@ def run_pipeline(
         broll_clips = f_broll.result()
 
     if strict_no_text:
-        related_images = filter_images_no_text(api_key, related_images, max_check=10)
-        wiki_images = filter_images_no_text(api_key, wiki_images, max_check=8)
+        wiki_images, related_images = filter_images_no_text_combined(api_key, used_model, wiki_images, related_images)
 
-    return post, analysis, wiki_images, openverse_images, related_sites, related_images, broll_clips
+    return post, analysis, used_model, wiki_images, openverse_images, related_sites, related_images, broll_clips
 
 
 def render_image_grid(images: list[dict], empty_msg: str):
@@ -895,7 +931,7 @@ with st.sidebar:
         type="password",
         help="Get a free key at pixabay.com/api/docs/ to unlock playable HD stock B-roll videos.",
     )
-    model_id = st.selectbox("Gemini Free Model", ["gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash"])
+    model_id = st.selectbox("Preferred Gemini Model (Auto-Fallback On)", FALLBACK_MODELS)
     language = st.selectbox("Output Language", ["Bilingual (English + Hindi)", "Hindi (Devanagari)", "English"])
     strict_no_text = st.checkbox(
         "Strict AI No-Text Image Filter",
@@ -934,7 +970,7 @@ if st.button("Analyze & Fetch Clean Visuals", type="primary", use_container_widt
         uploaded_tuple = tuple((f.getvalue(), f.type, f.name) for f in (uploads or []))
         with st.spinner("Analyzing context, extracting clean media, scanning related websites, and filtering text-free visuals..."):
             try:
-                post, analysis, wiki_imgs, openverse_imgs, related_sites, related_imgs, broll_clips = run_pipeline(
+                post, analysis, used_model, wiki_imgs, openverse_imgs, related_sites, related_imgs, broll_clips = run_pipeline(
                     mode, url.strip(), script_or_notes.strip(), uploaded_tuple, model_id, language, strict_no_text, api_key, pixabay_key.strip()
                 )
             except Exception as e:
@@ -942,6 +978,7 @@ if st.button("Analyze & Fetch Clean Visuals", type="primary", use_container_widt
                 st.stop()
 
         st.subheader(analysis.get("headline", "Analysis Ready"))
+        st.caption(f"Completed using **{used_model}**")
 
         if mode == "script":
             t_main, t_viral, t_wiki, t_rel, t_broll = st.tabs([
@@ -1026,7 +1063,6 @@ if st.button("Analyze & Fetch Clean Visuals", type="primary", use_container_widt
                 else:
                     st.info("No outbound links found.")
 
-        # Shared Tabs across Both Modes
         with t_viral:
             st.markdown("### Viral Clean Visual Concepts (Strictly NO TEXT on Images)")
             for idx, idea in enumerate(analysis.get("viral_no_text_image_ideas", []), 1):
@@ -1052,7 +1088,7 @@ if st.button("Analyze & Fetch Clean Visuals", type="primary", use_container_widt
             else:
                 st.info("No related websites returned on this query.")
             st.markdown("### High-Res Related Images for Editing (Topic / Place / Incident)")
-            render_image_grid(related_imgs, "No text-free related web photos passed the filter (try turning off Strict AI No-Text Filter in the sidebar if you want to inspect all results).")
+            render_image_grid(related_imgs, "No text-free related web photos passed the filter (uncheck Strict AI No-Text Filter in the sidebar to see all raw results).")
 
         with t_broll:
             st.markdown("### B-Roll Video Clips (Wikimedia Commons, Pixabay & Web)")
