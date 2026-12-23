@@ -4,7 +4,7 @@ import re
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 import requests
 import streamlit as st
@@ -20,7 +20,7 @@ except Exception:
 st.set_page_config(page_title="Video Context, Wikipedia & Social Video Finder", layout="wide")
 
 WIKI_HEADERS = {
-    "User-Agent": "BiharPRWikiExtractor/3.4 (https://streamlit.app; contact@biharpr.local)"
+    "User-Agent": "BiharPRWikiExtractor/3.5 (https://streamlit.app; contact@biharpr.local)"
 }
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
@@ -33,6 +33,16 @@ FALLBACK_MODELS = [
     "gemini-4-hydrogen",
     "gemini-helium",
 ]
+
+PLATFORMS_ORDER = [
+    "YouTube",
+    "Instagram",
+    "Facebook",
+    "X (Twitter)",
+    "Threads",
+]
+
+CATEGORIES_ORDER = ["Topic", "Subject", "Place", "People"]
 
 
 def generate_with_fallback(client: genai.Client, preferred_model: str, contents, config: types.GenerateContentConfig):
@@ -152,7 +162,7 @@ def upload_media_bytes_to_gemini(client: genai.Client, data: bytes, mime_type: s
             os.remove(tmp_path)
 
 
-# ---------- 2. STAGE 1: CONTEXT ANALYSIS + WIKIPEDIA & SOCIAL VIDEO QUERIES ----------
+# ---------- 2. STAGE 1: CONTEXT ANALYSIS + CATEGORIZED SEARCH BUCKETS ----------
 
 def transcribe_and_analyze_context(
     api_key: str,
@@ -167,8 +177,25 @@ def transcribe_and_analyze_context(
     remote_file_name = None
     is_script = input_mode == "Paste Script"
 
-    social_query_field = """
-  "social_video_queries": ["2 to 3 focused search queries (mix of exact person/event/place keywords) to find related video posts on YouTube, Instagram Reels, X, Facebook, and Threads covering the EXACT same topic or incident"]
+    buckets_schema = """
+  "social_search_buckets": {
+    "Topic": {
+      "label": "Exact event, scheme, or incident name (e.g. 'Hapur Sankalp Rally' or 'Bharat Ka Loksangeet')",
+      "queries": ["2 SHORT 2-4 word search queries for this exact event/topic (keep short so Instagram Reels & Facebook Videos match)"]
+    },
+    "Subject": {
+      "label": "Broader subject, theme, or policy area (e.g. 'BJP Political Rally' or 'Bihar Folk Music')",
+      "queries": ["2 SHORT 2-4 word search queries for this subject/theme"]
+    },
+    "Place": {
+      "label": "Exact city, district, state, or venue (e.g. 'Hapur Uttar Pradesh' or 'Bapu Sabhagar Patna')",
+      "queries": ["1-2 SHORT 2-3 word search queries for this location/venue + event"]
+    },
+    "People": {
+      "label": "Key leaders or people involved (e.g. 'Samrat Choudhary, PM Narendra Modi')",
+      "queries": ["2 SHORT 2-3 word search queries naming the main people (e.g. 'Samrat Choudhary', 'PM Modi Hapur')"]
+    }
+  }
 """
 
     if is_script:
@@ -176,9 +203,9 @@ def transcribe_and_analyze_context(
 You are a Senior Video Researcher & Bihar Political/Governance PR Analyst.
 Read the provided script, understand its complete context quickly and concisely, and:
 1. Choose 5 to 6 REAL, specific Wikipedia articles matching the exact people, places, institutions, schemes, or events (plus up to 2 Hindi Wikipedia titles when relevant).
-2. Generate 2 to 3 crisp search queries to find related social media VIDEO posts (YouTube, Instagram Reels, X videos, Facebook Reels/Videos, Threads videos) on the exact same topic/incident.
+2. Build `social_search_buckets` categorized strictly into Topic, Subject, Place, and People with SHORT 2-4 word search queries (short queries are critical so Instagram Reels and Facebook Videos return hits).
 
-Output language for analysis fields: {output_lang} (keep `english_wikipedia_articles` in English).
+Output language for analysis fields: {output_lang} (keep `english_wikipedia_articles` and `social_search_buckets` queries in concise English/Hinglish keywords).
 
 Return ONLY valid JSON with this exact schema:
 {{
@@ -198,7 +225,7 @@ Return ONLY valid JSON with this exact schema:
   "hindi_wikipedia_articles": [
     {{"title": "Exact Hindi Wikipedia Article Title in Devanagari", "why_relevant": "Short 1-line reason"}}
   ],
-{social_query_field}
+{buckets_schema}
 }}
 """
     else:
@@ -209,9 +236,9 @@ YOUR JOB (STRICT ORDER):
 1. TRANSCRIBE FIRST: Produce a clean verbatim transcript of everything spoken in the video/audio (original Hindi/Hinglish/English) plus note key on-screen text/banners.
 2. UNDERSTAND CONTEXT: Break down what happened, why it happened, the need, and impacts on the Bihar Government (including CM Samrat Choudhary if relevant) and the people of Bihar.
 3. CHOOSE EXACT WIKIPEDIA ARTICLES: Select 5 to 6 REAL, specific English Wikipedia article titles (plus up to 2 Hindi Wikipedia titles if relevant) matching the exact people, places, institutions, schemes, or events.
-4. GENERATE SOCIAL VIDEO QUERIES: Provide 2 to 3 focused search queries to find related video posts on YouTube, Instagram Reels, X, Facebook, and Threads on the exact same event/context.
+4. BUILD CATEGORIZED SOCIAL VIDEO QUERIES: Fill `social_search_buckets` for Topic, Subject, Place, and People using SHORT 2-4 word queries so Instagram Reels, Facebook Videos, YouTube, and X return real matches.
 
-Output language for analysis fields: {output_lang} (keep `transcript` in original spoken language and `english_wikipedia_articles` in English).
+Output language for analysis fields: {output_lang} (keep `transcript` in original spoken language and `english_wikipedia_articles` / search queries in concise English/Hinglish).
 
 Return ONLY valid JSON with this exact schema:
 {{
@@ -232,7 +259,7 @@ Return ONLY valid JSON with this exact schema:
   "hindi_wikipedia_articles": [
     {{"title": "Exact Hindi Wikipedia Article Title in Devanagari", "why_relevant": "Short 1-line reason"}}
   ],
-{social_query_field}
+{buckets_schema}
 }}
 """
 
@@ -243,8 +270,8 @@ Return ONLY valid JSON with this exact schema:
             contents.append(types.Part.from_uri(file_uri=canonical_yt, mime_type="video/mp4"))
             contents.append(
                 f"Watch and listen to this full YouTube video ({canonical_yt}). "
-                "Transcribe all spoken words accurately, understand the full context, pick the exact Wikipedia articles, "
-                "and create search queries to find related social media video posts."
+                "Transcribe all spoken words accurately, understand the full context, pick exact Wikipedia articles, "
+                "and create short categorized search queries (Topic, Subject, Place, People) for social media videos."
             )
             try:
                 resp, used_model = generate_with_fallback(
@@ -263,7 +290,7 @@ Return ONLY valid JSON with this exact schema:
 
         elif input_mode == "X (Twitter) Post / Video Link":
             x_data = extract_x_post_media(url)
-            prompt_text = f"X Post by {x_data['author']}:\n{x_data['text']}\n\nTranscribe any attached video/audio, read any attached image text, understand full context, choose exact Wikipedia articles, and suggest social video search queries."
+            prompt_text = f"X Post by {x_data['author']}:\n{x_data['text']}\n\nTranscribe any attached video/audio, read any attached image text, understand full context, choose exact Wikipedia articles, and build short Topic/Subject/Place/People search queries."
             if x_data["video_url"]:
                 v_resp = requests.get(x_data["video_url"], headers=WIKI_HEADERS, timeout=25)
                 v_resp.raise_for_status()
@@ -282,10 +309,10 @@ Return ONLY valid JSON with this exact schema:
             ext = os.path.splitext(uploaded_file.name)[1] or ".mp4"
             media_part, remote_file_name = upload_media_bytes_to_gemini(client, file_bytes, mime, ext)
             contents.append(media_part)
-            contents.append("Transcribe this entire video/audio file accurately first, understand its full context, select exact Wikipedia articles, and generate social media video search queries.")
+            contents.append("Transcribe this entire video/audio file accurately first, understand its full context, select exact Wikipedia articles, and build short Topic/Subject/Place/People social video search queries.")
 
         else:
-            contents.append(f"Analyze this script, choose exact matching Wikipedia articles, and generate social video search queries:\n\n{script_text}")
+            contents.append(f"Analyze this script, choose exact matching Wikipedia articles, and build short Topic/Subject/Place/People social video search queries:\n\n{script_text}")
 
         resp, used_model = generate_with_fallback(
             client, model_id, contents,
@@ -516,15 +543,14 @@ def gather_wikipedia_only_assets(analysis: dict) -> tuple[list[dict], list[dict]
     return articles, all_videos, all_audios
 
 
-# ---------- 4. STAGE 2B: SOCIAL MEDIA VIDEO-ONLY LINKS (CATEGORIZED BY PLATFORM) ----------
+# ---------- 4. STAGE 2B: MULTI-PLATFORM VIDEO-ONLY FINDER (TOPIC / SUBJECT / PLACE / PEOPLE) ----------
 
 def canonical_youtube_key(url: str) -> tuple[str, str] | None:
     parsed = urlparse(url)
     host = parsed.netloc.lower()
     if not any(d in host for d in ("youtube.com", "youtu.be")):
         return None
-    vid = ""
-    is_short = False
+    vid, is_short = "", False
     if "youtu.be" in host:
         vid = parsed.path.lstrip("/").split("/")[0]
     elif "/shorts/" in parsed.path:
@@ -540,44 +566,59 @@ def canonical_youtube_key(url: str) -> tuple[str, str] | None:
     return vid, clean_url
 
 
-def canonical_instagram_video_key(url: str) -> tuple[str, str] | None:
-    m = re.search(r"instagram\.com/(?:[^/]+/)?(reel|reels|tv)/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
+def canonical_instagram_video_key(url: str) -> tuple[str, str, str] | None:
+    """Strictly matches Instagram video URLs: /reel/, /reels/, /<user>/reel/, /tv/."""
+    m = re.search(r"instagram\.com/(?:[A-Za-z0-9._]+/)?(reel|reels|tv)/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
     if not m:
         return None
-    kind = "reel" if m.group(1).lower() in ("reel", "reels") else "tv"
+    kind_raw = m.group(1).lower()
+    kind = "reel" if kind_raw in ("reel", "reels") else "tv"
     code = m.group(2)
-    return code, f"https://www.instagram.com/{kind}/{code}/"
+    label = "Reel" if kind == "reel" else "IGTV Video"
+    return code, f"https://www.instagram.com/{kind}/{code}/", label
 
 
-def canonical_facebook_video_key(url: str) -> tuple[str, str] | None:
+def canonical_facebook_video_key(url: str) -> tuple[str, str, str] | None:
+    """Strictly matches ALL Facebook video/reel URL formats."""
     low = url.lower()
     if "fb.watch/" in low:
         m = re.search(r"fb\.watch/([A-Za-z0-9_-]+)", url)
         if m:
-            return m.group(1), f"https://fb.watch/{m.group(1)}/"
+            return f"fbw_{m.group(1)}", f"https://fb.watch/{m.group(1)}/", "FB Video"
     if "facebook.com" not in low:
         return None
-    m_reel = re.search(r"facebook\.com/reel/(\d+)", url)
+
+    m_reel = re.search(r"facebook\.com/(?:reel|reels)/(\d+)", url, re.IGNORECASE)
     if m_reel:
-        return f"reel_{m_reel.group(1)}", f"https://www.facebook.com/reel/{m_reel.group(1)}/"
-    m_vid = re.search(r"facebook\.com/[^/]+/videos/(\d+)", url)
+        return f"reel_{m_reel.group(1)}", f"https://www.facebook.com/reel/{m_reel.group(1)}/", "FB Reel"
+
+    m_share_r = re.search(r"facebook\.com/share/r/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
+    if m_share_r:
+        return f"sh_r_{m_share_r.group(1)}", f"https://www.facebook.com/share/r/{m_share_r.group(1)}/", "FB Reel"
+
+    m_share_v = re.search(r"facebook\.com/share/v/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
+    if m_share_v:
+        return f"sh_v_{m_share_v.group(1)}", f"https://www.facebook.com/share/v/{m_share_v.group(1)}/", "FB Video"
+
+    m_vid = re.search(r"facebook\.com/.+?/videos/(?:[^/]+/)?(\d+)", url, re.IGNORECASE)
     if m_vid:
-        return f"vid_{m_vid.group(1)}", f"https://www.facebook.com/watch/?v={m_vid.group(1)}"
-    if "/watch" in low:
+        return f"vid_{m_vid.group(1)}", f"https://www.facebook.com/watch/?v={m_vid.group(1)}", "FB Video"
+
+    if "/watch" in low or "video.php" in low:
         vid = parse_qs(urlparse(url).query).get("v", [""])[0]
-        if vid:
-            return f"watch_{vid}", f"https://www.facebook.com/watch/?v={vid}"
+        if vid and vid.isdigit():
+            return f"watch_{vid}", f"https://www.facebook.com/watch/?v={vid}", "FB Video"
+
     return None
 
 
-def verify_x_video_post(url: str, fallback_title: str = "") -> dict | None:
-    """Checks candidate X post via FxTwitter — returns item ONLY if the post actually contains a video."""
+def verify_x_video_post(url: str, fallback_title: str, category: str, category_label: str) -> dict | None:
     m = re.search(r"(?:x|twitter)\.com/([^/]+)/status/(\d+)", url)
     if not m:
         return None
     user, tweet_id = m.group(1), m.group(2)
     try:
-        r = requests.get(f"https://api.fxtwitter.com/{user}/status/{tweet_id}", headers=WIKI_HEADERS, timeout=6)
+        r = requests.get(f"https://api.fxtwitter.com/{user}/status/{tweet_id}", headers=WIKI_HEADERS, timeout=5)
         if not r.ok:
             return None
         tweet = r.json().get("tweet") or r.json().get("status") or {}
@@ -595,7 +636,10 @@ def verify_x_video_post(url: str, fallback_title: str = "") -> dict | None:
         views = tweet.get("views")
         meta = f"@{handle} • {dur_str}" + (f" • {views:,} views" if isinstance(views, int) else "")
         return {
-            "id": tweet_id,
+            "id": f"x_{tweet_id}",
+            "platform": "X (Twitter)",
+            "category": category,
+            "category_label": category_label,
             "title": title,
             "url": f"https://x.com/{handle}/status/{tweet_id}",
             "meta": meta,
@@ -604,8 +648,7 @@ def verify_x_video_post(url: str, fallback_title: str = "") -> dict | None:
         return None
 
 
-def verify_threads_video_post(url: str, fallback_title: str = "") -> dict | None:
-    """Returns Threads link ONLY if the public page actually embeds a video."""
+def verify_threads_video_post(url: str, fallback_title: str, category: str, category_label: str) -> dict | None:
     m = re.search(r"threads\.(?:net|com)/@?([^/]+)/post/([A-Za-z0-9_-]+)", url)
     if not m:
         return None
@@ -618,7 +661,10 @@ def verify_threads_video_post(url: str, fallback_title: str = "") -> dict | None
         if 'property="og:video"' not in html and '"video_versions"' not in html and '"is_video":true' not in html:
             return None
         return {
-            "id": code,
+            "id": f"th_{code}",
+            "platform": "Threads",
+            "category": category,
+            "category_label": category_label,
             "title": fallback_title or f"Threads Video by @{handle}",
             "url": f"https://www.threads.net/@{handle}/post/{code}",
             "meta": f"@{handle} • Verified Video",
@@ -627,164 +673,172 @@ def verify_threads_video_post(url: str, fallback_title: str = "") -> dict | None
         return None
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def gather_social_media_videos(queries_tuple: tuple[str, ...], exclude_url: str = "") -> dict[str, list[dict]]:
-    """Finds related social media VIDEO-ONLY links categorized strictly by platform name."""
-    categorized = {
-        "YouTube": [],
-        "Instagram (Reels & Videos)": [],
-        "X (Twitter) Videos": [],
-        "Facebook (Reels & Videos)": [],
-        "Threads Videos": [],
-    }
-    if not DDGS or not queries_tuple:
-        return categorized
+def ddgs_text_multi(query: str, max_results: int = 8) -> list[dict]:
+    """Queries India-region metasearch across multiple engines so Instagram & Facebook URLs surface reliably."""
+    for backend in ("auto", "bing,google,yahoo", "brave,duckduckgo"):
+        try:
+            hits = DDGS(timeout=6).text(query, region="in-en", max_results=max_results, backend=backend) or []
+            if hits:
+                return hits
+        except Exception:
+            continue
+    return []
 
-    primary_q = queries_tuple[0]
-    secondary_q = queries_tuple[1] if len(queries_tuple) > 1 else primary_q
+
+def ddgs_videos_in(query: str, max_results: int = 10) -> list[dict]:
+    try:
+        return DDGS(timeout=6).videos(query, region="in-en", max_results=max_results) or []
+    except Exception:
+        return []
+
+
+def normalize_buckets(analysis: dict) -> dict[str, dict]:
+    raw = analysis.get("social_search_buckets") or {}
+    fallback_q = (analysis.get("headline") or "")[:50]
+    cleaned = {}
+    for cat in CATEGORIES_ORDER:
+        entry = raw.get(cat) or raw.get(cat.lower()) or {}
+        label = (entry.get("label") or "").strip()
+        queries = [q.strip() for q in (entry.get("queries") or []) if q and q.strip()]
+        if not queries and label:
+            queries = [label]
+        if not queries and cat == "Topic" and fallback_q:
+            queries = [fallback_q]
+        cleaned[cat] = {"label": label or (queries[0] if queries else cat), "queries": queries[:2]}
+    return cleaned
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def gather_categorized_social_videos(buckets_json: str, exclude_url: str = "") -> list[dict]:
+    """
+    Searches YouTube, Instagram, Facebook, X, and Threads across Topic, Subject, Place, and People.
+    Returns a flat list of verified VIDEO-ONLY items tagged with platform + category + category_label.
+    """
+    if not DDGS:
+        return []
+
+    buckets = json.loads(buckets_json)
     exclude_norm = exclude_url.strip().rstrip("/").lower()
 
-    seen_yt, seen_ig, seen_fb = set(), set(), set()
-    x_candidates, threads_candidates = {}, {}
-
-    def run_ddgs_videos(q: str, max_res: int = 12):
-        try:
-            return DDGS(timeout=6).videos(q, max_results=max_res) or []
-        except Exception:
-            return []
-
-    def run_ddgs_text(q: str, max_res: int = 8):
-        try:
-            return DDGS(timeout=6).text(q, max_results=max_res) or []
-        except Exception:
-            return []
-
-    # Execute all platform searches in parallel
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        f_vid_1 = pool.submit(run_ddgs_videos, primary_q, 14)
-        f_vid_2 = pool.submit(run_ddgs_videos, secondary_q, 10) if secondary_q != primary_q else None
-        f_yt = pool.submit(run_ddgs_text, f"site:youtube.com/watch OR site:youtube.com/shorts {primary_q}", 8)
-        f_ig = pool.submit(run_ddgs_text, f"site:instagram.com/reel {primary_q}", 8)
-        f_fb = pool.submit(run_ddgs_text, f"(site:facebook.com/reel OR site:facebook.com/watch) {primary_q}", 8)
-        f_x = pool.submit(run_ddgs_text, f"site:x.com/status OR site:x.com {primary_q} video", 10)
-        f_th = pool.submit(run_ddgs_text, f"site:threads.net {primary_q} video", 5)
-
-        video_hits = f_vid_1.result() + (f_vid_2.result() if f_vid_2 else [])
-        yt_hits = f_yt.result()
-        ig_hits = f_ig.result()
-        fb_hits = f_fb.result()
-        x_hits = f_x.result()
-        th_hits = f_th.result()
-
-    # 1. Process general video metasearch results into their exact platforms
-    for hit in video_hits:
-        link = hit.get("content") or ""
-        title = (hit.get("title") or "").strip()
-        dur = hit.get("duration") or ""
-        pub = hit.get("publisher") or ""
-        if not link or link.rstrip("/").lower() == exclude_norm:
+    # Build targeted short-query tasks per category
+    search_tasks = []
+    for cat in CATEGORIES_ORDER:
+        label = buckets[cat]["label"]
+        qs = buckets[cat]["queries"]
+        if not qs:
             continue
+        q1 = qs[0]
+        q2 = qs[1] if len(qs) > 1 else q1
 
-        yt = canonical_youtube_key(link)
-        if yt and yt[0] not in seen_yt:
-            seen_yt.add(yt[0])
-            kind = "Short" if "/shorts/" in yt[1] else "Video"
-            meta = " • ".join(p for p in (kind, dur, pub) if p)
-            categorized["YouTube"].append({"title": title or "YouTube Video", "url": yt[1], "meta": meta})
-            continue
+        # 1. Instagram Reels (short query + domain-level & path-level variants)
+        search_tasks.append(("text", cat, label, f"site:instagram.com reel {q1}", 8))
+        if cat in ("Topic", "People"):
+            search_tasks.append(("text", cat, label, f"site:instagram.com/reel {q2}", 8))
 
-        ig = canonical_instagram_video_key(link)
-        if ig and ig[0] not in seen_ig:
-            seen_ig.add(ig[0])
-            categorized["Instagram (Reels & Videos)"].append({"title": title or "Instagram Reel", "url": ig[1], "meta": dur or "Reel"})
-            continue
+        # 2. Facebook Reels & Videos (two clean patterns — avoids brittle OR syntax)
+        search_tasks.append(("text", cat, label, f"site:facebook.com reel {q1}", 8))
+        search_tasks.append(("text", cat, label, f"site:facebook.com videos {q2}", 8))
 
-        fb = canonical_facebook_video_key(link)
-        if fb and fb[0] not in seen_fb:
-            seen_fb.add(fb[0])
-            categorized["Facebook (Reels & Videos)"].append({"title": title or "Facebook Video", "url": fb[1], "meta": dur or "Video"})
-            continue
+        # 3. YouTube & general video search
+        search_tasks.append(("videos", cat, label, q1, 8))
 
-        m_x = re.search(r"(?:x|twitter)\.com/([^/]+)/status/(\d+)", link)
-        if m_x and m_x.group(2) not in x_candidates:
-            x_candidates[m_x.group(2)] = (link, title)
+        # 4. X & Threads candidates (will be strictly verified for video below)
+        if cat in ("Topic", "People", "Subject"):
+            search_tasks.append(("text", cat, label, f"site:x.com {q1}", 7))
+        if cat == "Topic":
+            search_tasks.append(("text", cat, label, f"site:threads.net {q1} video", 5))
 
-    # 2. Process targeted platform searches
-    for hit in yt_hits:
-        link, title = hit.get("href", ""), (hit.get("title") or "").strip()
-        if not link or link.rstrip("/").lower() == exclude_norm:
-            continue
-        yt = canonical_youtube_key(link)
-        if yt and yt[0] not in seen_yt:
-            seen_yt.add(yt[0])
-            kind = "Short" if "/shorts/" in yt[1] else "Video"
-            categorized["YouTube"].append({"title": title or "YouTube Video", "url": yt[1], "meta": kind})
+    def run_task(task):
+        kind, cat, label, q, limit = task
+        hits = ddgs_videos_in(q, limit) if kind == "videos" else ddgs_text_multi(q, limit)
+        return kind, cat, label, hits
 
-    for hit in ig_hits:
-        link, title = hit.get("href", ""), (hit.get("title") or "").strip()
-        if not link or link.rstrip("/").lower() == exclude_norm:
-            continue
-        ig = canonical_instagram_video_key(link)
-        if ig and ig[0] not in seen_ig:
-            seen_ig.add(ig[0])
-            categorized["Instagram (Reels & Videos)"].append({"title": title or "Instagram Reel", "url": ig[1], "meta": "Reel"})
+    results_by_id = {}
+    x_candidates = {}
+    th_candidates = {}
 
-    for hit in fb_hits:
-        link, title = hit.get("href", ""), (hit.get("title") or "").strip()
-        if not link or link.rstrip("/").lower() == exclude_norm:
-            continue
-        fb = canonical_facebook_video_key(link)
-        if fb and fb[0] not in seen_fb:
-            seen_fb.add(fb[0])
-            kind = "Reel" if "/reel/" in fb[1] else "Video"
-            categorized["Facebook (Reels & Videos)"].append({"title": title or "Facebook Video", "url": fb[1], "meta": kind})
+    def add_item(item: dict):
+        if item["url"].rstrip("/").lower() == exclude_norm:
+            return
+        if item["id"] not in results_by_id:
+            results_by_id[item["id"]] = item
 
-    for hit in x_hits:
-        link, title = hit.get("href", ""), (hit.get("title") or "").strip()
-        if not link or link.rstrip("/").lower() == exclude_norm:
-            continue
-        m_x = re.search(r"(?:x|twitter)\.com/([^/]+)/status/(\d+)", link)
-        if m_x and m_x.group(2) not in x_candidates:
-            x_candidates[m_x.group(2)] = (link, title)
-
-    for hit in th_hits:
-        link, title = hit.get("href", ""), (hit.get("title") or "").strip()
-        if not link or link.rstrip("/").lower() == exclude_norm:
-            continue
-        m_th = re.search(r"threads\.(?:net|com)/@?([^/]+)/post/([A-Za-z0-9_-]+)", link)
-        if m_th and m_th.group(2) not in threads_candidates:
-            threads_candidates[m_th.group(2)] = (link, title)
-
-    # 3. Verify X and Threads candidates in parallel so ONLY true video posts are kept
     with ThreadPoolExecutor(max_workers=8) as pool:
-        x_futs = [pool.submit(verify_x_video_post, lnk, ttl) for lnk, ttl in list(x_candidates.values())[:8]]
-        th_futs = [pool.submit(verify_threads_video_post, lnk, ttl) for lnk, ttl in list(threads_candidates.values())[:4]]
+        for kind, cat, label, hits in pool.map(run_task, search_tasks):
+            for hit in hits:
+                link = (hit.get("content") if kind == "videos" else hit.get("href")) or ""
+                title = (hit.get("title") or "").strip()
+                dur = hit.get("duration") or ""
+                pub = hit.get("publisher") or ""
+                if not link or link.rstrip("/").lower() == exclude_norm:
+                    continue
 
-        seen_x = set()
-        for fut in x_futs:
+                yt = canonical_youtube_key(link)
+                if yt:
+                    yt_kind = "Short" if "/shorts/" in yt[1] else "Video"
+                    meta = " • ".join(p for p in (yt_kind, dur, pub) if p)
+                    add_item({
+                        "id": f"yt_{yt[0]}",
+                        "platform": "YouTube",
+                        "category": cat,
+                        "category_label": label,
+                        "title": title or "YouTube Video",
+                        "url": yt[1],
+                        "meta": meta,
+                    })
+                    continue
+
+                ig = canonical_instagram_video_key(link)
+                if ig:
+                    add_item({
+                        "id": f"ig_{ig[0]}",
+                        "platform": "Instagram",
+                        "category": cat,
+                        "category_label": label,
+                        "title": title or f"Instagram {ig[2]}",
+                        "url": ig[1],
+                        "meta": ig[2],
+                    })
+                    continue
+
+                fb = canonical_facebook_video_key(link)
+                if fb:
+                    add_item({
+                        "id": f"fb_{fb[0]}",
+                        "platform": "Facebook",
+                        "category": cat,
+                        "category_label": label,
+                        "title": title or f"Facebook {fb[2]}",
+                        "url": fb[1],
+                        "meta": fb[2],
+                    })
+                    continue
+
+                m_x = re.search(r"(?:x|twitter)\.com/([^/]+)/status/(\d+)", link)
+                if m_x and m_x.group(2) not in x_candidates:
+                    x_candidates[m_x.group(2)] = (link, title, cat, label)
+                    continue
+
+                m_th = re.search(r"threads\.(?:net|com)/@?([^/]+)/post/([A-Za-z0-9_-]+)", link)
+                if m_th and m_th.group(2) not in th_candidates:
+                    th_candidates[m_th.group(2)] = (link, title, cat, label)
+
+    # Verify X and Threads candidates in parallel so ONLY genuine video posts appear
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        x_futs = [pool.submit(verify_x_video_post, lnk, ttl, cat, lbl) for lnk, ttl, cat, lbl in list(x_candidates.values())[:10]]
+        th_futs = [pool.submit(verify_threads_video_post, lnk, ttl, cat, lbl) for lnk, ttl, cat, lbl in list(th_candidates.values())[:4]]
+        for fut in x_futs + th_futs:
             item = fut.result()
-            if item and item["id"] not in seen_x and item["url"].rstrip("/").lower() != exclude_norm:
-                seen_x.add(item["id"])
-                categorized["X (Twitter) Videos"].append(item)
+            if item:
+                add_item(item)
 
-        seen_th = set()
-        for fut in th_futs:
-            item = fut.result()
-            if item and item["id"] not in seen_th and item["url"].rstrip("/").lower() != exclude_norm:
-                seen_th.add(item["id"])
-                categorized["Threads Videos"].append(item)
-
-    # Cap neatly per platform
-    for k in categorized:
-        categorized[k] = categorized[k][:10]
-
-    return categorized
+    return list(results_by_id.values())
 
 
 # ---------- 5. CLEAN STREAMLIT INTERFACE ----------
 
 st.title("Video Context, Wikipedia Media & Social Video Finder")
-st.caption("1) Transcribe & understand context -> 2) Extract EVERY image/video/audio from matched Wikipedia pages -> 3) List related social media VIDEO links by platform.")
+st.caption("1) Transcribe & understand context -> 2) Extract EVERY image/video/audio from matched Wikipedia pages -> 3) Find YouTube, Instagram, Facebook & X videos categorized by Topic, Subject, Place & People.")
 
 try:
     secret_gemini = st.secrets.get("GEMINI_API_KEY", "")
@@ -827,7 +881,7 @@ if st.button("Analyze Context, Extract Wikipedia Media & Find Social Videos", ty
         st.stop()
 
     t0 = time.perf_counter()
-    with st.spinner("Step 1/2: Understanding context and selecting Wikipedia articles & social search terms..."):
+    with st.spinner("Step 1/2: Understanding context and building Topic, Subject, Place & People search categories..."):
         try:
             analysis, used_model = transcribe_and_analyze_context(
                 api_key, model_id, input_mode, url.strip(), script_text.strip(), uploaded_file, output_lang
@@ -837,15 +891,14 @@ if st.button("Analyze Context, Extract Wikipedia Media & Find Social Videos", ty
             st.stop()
     ai_seconds = round(time.perf_counter() - t0, 1)
 
-    social_queries = tuple(
-        q.strip() for q in (analysis.get("social_video_queries") or [analysis.get("headline", "")]) if q and q.strip()
-    )[:3]
+    buckets = normalize_buckets(analysis)
+    buckets_json = json.dumps(buckets, sort_keys=True)
 
     t1 = time.perf_counter()
-    with st.spinner("Step 2/2: Extracting all Wikipedia media & finding related social media videos in parallel..."):
+    with st.spinner("Step 2/2: Extracting all Wikipedia media & searching YouTube, Instagram, Facebook & X videos in parallel..."):
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_wiki = pool.submit(gather_wikipedia_only_assets, analysis)
-            f_social = pool.submit(gather_social_media_videos, social_queries, url.strip())
+            f_social = pool.submit(gather_categorized_social_videos, buckets_json, url.strip())
             articles, wiki_videos, wiki_audios = f_wiki.result()
             social_videos = f_social.result()
     fetch_seconds = round(time.perf_counter() - t1, 1)
@@ -857,7 +910,7 @@ if st.button("Analyze Context, Extract Wikipedia Media & Find Social Videos", ty
         "wiki_videos": wiki_videos,
         "wiki_audios": wiki_audios,
         "social_videos": social_videos,
-        "social_queries": social_queries,
+        "buckets": buckets,
         "ai_seconds": ai_seconds,
         "fetch_seconds": fetch_seconds,
     }
@@ -869,10 +922,11 @@ if "last_result" in st.session_state:
     articles = res["articles"]
     wiki_videos = res["wiki_videos"]
     wiki_audios = res["wiki_audios"]
-    social_videos = res.get("social_videos", {})
+    social_videos = res.get("social_videos", [])
+    buckets = res.get("buckets", {})
 
     total_images = sum(len(art.get("images", [])) for art in articles)
-    total_social_videos = sum(len(v) for v in social_videos.values())
+    total_social_videos = len(social_videos)
 
     st.subheader(analysis.get("headline", "Context & Media Ready"))
     st.caption(
@@ -972,19 +1026,84 @@ if "last_result" in st.session_state:
             st.info("None of the matched Wikipedia articles currently embed an audio file.")
 
     with tab5:
-        st.markdown("### Related Social Media Video Links (Video-Only, Categorized by Platform)")
-        if res.get("social_queries"):
-            st.caption("Matched using context queries: " + " | ".join(f"`{q}`" for q in res["social_queries"]))
+        st.markdown("### Related Social Media Video Links (Video-Only)")
 
-        if total_social_videos == 0:
-            st.info("No verified social media video links were returned for this query right now. Try again in a few seconds if search backends briefly rate-limited.")
-        else:
-            for platform_name, items in social_videos.items():
-                if not items:
+        # Display extracted Context Categories cleanly
+        if buckets:
+            bcols = st.columns(4)
+            for idx, cat in enumerate(CATEGORIES_ORDER):
+                lbl = buckets.get(cat, {}).get("label", "-")
+                bcols[idx].info(f"**{cat}:**\n{lbl}")
+
+        # Quick counts per platform
+        p_counts = {p: sum(1 for v in social_videos if v["platform"] == p) for p in PLATFORMS_ORDER}
+        mcols = st.columns(5)
+        for idx, p in enumerate(PLATFORMS_ORDER):
+            mcols[idx].metric(p, p_counts[p])
+
+        view_col, filter_col = st.columns([1.2, 1.8])
+        with view_col:
+            group_mode = st.radio(
+                "Group Video Links By:",
+                ["Platform -> Topic / Subject / Place / People", "Topic / Subject / Place / People -> Platform"],
+                horizontal=False,
+            )
+        with filter_col:
+            selected_cats = st.multiselect(
+                "Filter Categories:",
+                CATEGORIES_ORDER,
+                default=CATEGORIES_ORDER,
+            )
+
+        filtered_social = [v for v in social_videos if v["category"] in selected_cats]
+
+        if not filtered_social:
+            st.info("No verified video links matched the selected filter.")
+        elif group_mode.startswith("Platform"):
+            for plat in PLATFORMS_ORDER:
+                plat_items = [v for v in filtered_social if v["platform"] == plat]
+                if not plat_items:
                     continue
-                with st.expander(f"{platform_name} — {len(items)} video links", expanded=True):
-                    for item in items:
-                        meta_txt = f"  `{item['meta']}`" if item.get("meta") else ""
-                        st.markdown(f"- **[{item['title']}]({item['url']})**{meta_txt}\n  {item['url']}")
-                    with st.popover("Copy all raw links for this platform"):
-                        st.code("\n".join(item["url"] for item in items), language=None)
+                with st.expander(f"{plat} — {len(plat_items)} video links", expanded=True):
+                    for cat in CATEGORIES_ORDER:
+                        cat_items = [v for v in plat_items if v["category"] == cat]
+                        if not cat_items:
+                            continue
+                        cat_lbl = buckets.get(cat, {}).get("label", cat)
+                        st.markdown(f"#### {cat}: {cat_lbl} ({len(cat_items)})")
+                        for item in cat_items:
+                            meta_txt = f"  `{item['meta']}`" if item.get("meta") else ""
+                            st.markdown(f"- **[{item['title']}]({item['url']})**{meta_txt}\n  {item['url']}")
+                    with st.popover(f"Copy all {plat} video links"):
+                        st.code("\n".join(v["url"] for v in plat_items), language=None)
+        else:
+            for cat in CATEGORIES_ORDER:
+                cat_items = [v for v in filtered_social if v["category"] == cat]
+                if not cat_items:
+                    continue
+                cat_lbl = buckets.get(cat, {}).get("label", cat)
+                with st.expander(f"{cat}: {cat_lbl} — {len(cat_items)} video links", expanded=True):
+                    for plat in PLATFORMS_ORDER:
+                        plat_items = [v for v in cat_items if v["platform"] == plat]
+                        if not plat_items:
+                            continue
+                        st.markdown(f"#### {plat} ({len(plat_items)})")
+                        for item in plat_items:
+                            meta_txt = f"  `{item['meta']}`" if item.get("meta") else ""
+                            st.markdown(f"- **[{item['title']}]({item['url']})**{meta_txt}\n  {item['url']}")
+                    with st.popover(f"Copy all {cat} video links"):
+                        st.code("\n".join(v["url"] for v in cat_items), language=None)
+
+        # Instant direct Reel/Video search shortcuts for brand-new events not yet indexed on Google/Bing
+        topic_q = (buckets.get("Topic", {}).get("queries") or [analysis.get("headline", "")])[0]
+        people_q = (buckets.get("People", {}).get("queries") or [topic_q])[0]
+        with st.expander("Live Direct Video Search Shortcuts (Useful for Brand-New / Last-Hour Events)"):
+            q_enc_t = quote_plus(topic_q)
+            q_enc_p = quote_plus(people_q)
+            st.markdown(
+                f"- **Instagram Reels (Topic):** [Search Google for Instagram Reels on '{topic_q}'](https://www.google.com/search?q=site:instagram.com/reel+{q_enc_t})\n"
+                f"- **Instagram Reels (People):** [Search Google for Instagram Reels on '{people_q}'](https://www.google.com/search?q=site:instagram.com/reel+{q_enc_p})\n"
+                f"- **Facebook Reels & Videos (Topic):** [Search Facebook Videos for '{topic_q}'](https://www.facebook.com/watch/search/?q={q_enc_t})\n"
+                f"- **Facebook Reels & Videos (People):** [Search Facebook Videos for '{people_q}'](https://www.facebook.com/watch/search/?q={q_enc_p})\n"
+                f"- **X Video Tab (Topic):** [Search X Videos for '{topic_q}'](https://x.com/search?q={q_enc_t}&f=video)"
+            )
